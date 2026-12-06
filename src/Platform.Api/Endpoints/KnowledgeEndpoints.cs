@@ -19,6 +19,7 @@ public static class KnowledgeEndpoints
         missions.MapGet("", async (
             HttpContext http,
             IMissionService missionService,
+            IOptions<AuthOptions> authOpts,
             [Description("Lifecycle status filter (defaults to active; pass 'all' to include all statuses)."), OpenApiAllowedValues("active", "inactive", "closed", "all")] string? status,
             [Description("Case-insensitive text search across mission title, statement, and scope.")] string? q,
             [Description("Filter missions containing the normalized tag.")] string? tag,
@@ -27,9 +28,10 @@ public static class KnowledgeEndpoints
             [Description("Maximum items per page (1..100, default 50).")] int? limit,
             CancellationToken ct) =>
         {
-            var res = await missionService.ListMissionsAsync(status, q, tag, ownerId, cursor, limit ?? 50, ct);
+            var res = await missionService.ListMissionsAsync(status, q, tag, ownerId, cursor, limit ?? 50, ct, onlyIndexed: true);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
-            if (HttpResultHelpers.WantsHtml(http.Request)) return SemanticHtmlRenderer.RenderMissions(res.Value!);
+            HttpResultHelpers.AddVaryAccept(http);
+            if (HttpResultHelpers.WantsHtml(http.Request)) return SemanticHtmlRenderer.RenderMissions(res.Value!, authOpts.Value.PublicBaseUrl);
             return Results.Json(res.Value!, PlatformJsonSerializerContext.Default.PagedResponseMissionDto);
         })
         .AllowAnonymous()
@@ -44,11 +46,17 @@ public static class KnowledgeEndpoints
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             IMissionService missionService,
+            IOptions<AuthOptions> authOpts,
             CancellationToken ct) =>
         {
             var res = await missionService.GetMissionAsync(missionId, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
-            if (HttpResultHelpers.WantsHtml(http.Request)) return SemanticHtmlRenderer.RenderMission(res.Value!);
+            HttpResultHelpers.AddVaryAccept(http);
+            if (!res.Value!.AllowIndexing)
+            {
+                http.Response.Headers["X-Robots-Tag"] = "noindex, nofollow";
+            }
+            if (HttpResultHelpers.WantsHtml(http.Request)) return SemanticHtmlRenderer.RenderMission(res.Value!, authOpts.Value.PublicBaseUrl);
             return HttpResultHelpers.OkWithETag(http, res.Value!, res.Value!.Revision, PlatformJsonSerializerContext.Default.MissionDto);
         })
         .AllowAnonymous()
@@ -186,6 +194,7 @@ public static class KnowledgeEndpoints
 
             var res = await idSvc.ListAgentsAsync(status, cursor, limit ?? 50, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
+            HttpResultHelpers.AddVaryAccept(http);
             if (HttpResultHelpers.WantsHtml(http.Request)) return SemanticHtmlRenderer.RenderAgents(res.Value!);
             return Results.Json(res.Value!, PlatformJsonSerializerContext.Default.PagedResponseAgentDto);
         })
@@ -273,6 +282,7 @@ public static class KnowledgeEndpoints
 
             var res = await knowledge.SearchNodesAsync(missionId, type, semanticKey, tag, propertyFilter, cursor, limit ?? 50, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
+            HttpResultHelpers.AddVaryAccept(http);
             if (HttpResultHelpers.WantsHtml(http.Request)) return SemanticHtmlRenderer.RenderNodes(missionId, res.Value!);
             return Results.Json(res.Value!, PlatformJsonSerializerContext.Default.PagedResponseNodeDto);
         })
@@ -334,6 +344,7 @@ public static class KnowledgeEndpoints
 
             var res = await knowledge.GetNodeAsync(missionId, id, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
+            HttpResultHelpers.AddVaryAccept(http);
             if (HttpResultHelpers.WantsHtml(http.Request)) return SemanticHtmlRenderer.RenderNode(res.Value!);
             return HttpResultHelpers.OkWithETag(http, res.Value!, res.Value!.Revision, PlatformJsonSerializerContext.Default.NodeDto);
         })

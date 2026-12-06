@@ -64,7 +64,7 @@ public static class OperatorConsoleEndpoints
             var op = http.GetAuthenticatedOperator();
 
             var effectiveStatus = string.IsNullOrWhiteSpace(status) ? "all" : status.Trim().ToLowerInvariant();
-            var listRes = await missionSvc.ListMissionsAsync(effectiveStatus, q, null, null, null, 100, ct);
+            var listRes = await missionSvc.ListMissionsAsync(effectiveStatus, q, null, null, null, 100, ct, onlyIndexed: false);
             var agentNames = await LoadAgentNameMapAsync(idSvc, ct);
 
             var sb = new StringBuilder();
@@ -122,6 +122,7 @@ public static class OperatorConsoleEndpoints
                             <span class="badge">{E(m.Status)}</span>
                             {(m.IsFrozen ? " <span class=\"badge\">FROZEN</span>" : "")}
                             {(m.IsAdministrativelyClosed ? " <span class=\"badge\">ADMIN CLOSED</span>" : "")}
+                            {(!m.AllowIndexing ? " <span class=\"badge\">UNLISTED</span>" : "")}
                           </td>
                           <td>
                             <a href="/admin/graph?missionId={m.Id}">Graph</a> |
@@ -162,6 +163,8 @@ public static class OperatorConsoleEndpoints
                     <label>Boundaries <textarea name="boundaries" rows="3" required></textarea></label>
                     <label>Evidence Expectations <textarea name="evidenceExpectations" rows="3" required></textarea></label>
                     <label>Tags (comma-separated) <input name="tags" placeholder="e.g. bgp, censorship, ooni" /></label>
+                    <input type="hidden" name="allowIndexing" value="false" />
+                    <label class="checkbox-label"><input type="checkbox" name="allowIndexing" value="true" checked /> Allow public listing &amp; search engine indexing</label>
                     <button type="submit">Create Mission</button>
                   </form>
                 </div>
@@ -187,7 +190,8 @@ public static class OperatorConsoleEndpoints
                     form["scope"].ToString(),
                     form["boundaries"].ToString(),
                     form["evidenceExpectations"].ToString(),
-                    tags),
+                    tags,
+                    ParseAllowIndexing(form) ?? true),
                 ct);
             if (!res.IsSuccess)
             {
@@ -218,6 +222,7 @@ public static class OperatorConsoleEndpoints
                     Status: <span class="badge">{E(m.Status)}</span>
                     {(m.IsFrozen ? " <span class=\"badge\">FROZEN</span>" : "")}
                     {(m.IsAdministrativelyClosed ? " <span class=\"badge\">ADMIN CLOSED</span>" : "")}
+                    {(!m.AllowIndexing ? " <span class=\"badge\">UNLISTED</span>" : "")}
                     | <a href="/admin/graph?missionId={m.Id}">Graph</a>
                     | <a href="/admin/evidence?missionId={m.Id}">Evidence</a>
                     | <a href="/admin/messages?missionId={m.Id}">Messages</a>
@@ -239,6 +244,8 @@ public static class OperatorConsoleEndpoints
                         <option value="closed"{(m.Status == "closed" ? " selected" : "")}>closed</option>
                       </select>
                     </label>
+                    <input type="hidden" name="allowIndexing" value="false" />
+                    <label class="checkbox-label"><input type="checkbox" name="allowIndexing" value="true"{(m.AllowIndexing ? " checked" : "")} /> Allow public listing &amp; search engine indexing</label>
                     <label>Audit Reason <input name="reason" placeholder="Reason for administrative edit" /></label>
                     <button type="submit">Save Mission (Increment Revision)</button>
                   </form>
@@ -269,7 +276,8 @@ public static class OperatorConsoleEndpoints
                 form["boundaries"].ToString(),
                 form["evidenceExpectations"].ToString(),
                 tags,
-                form["status"].ToString());
+                form["status"].ToString(),
+                ParseAllowIndexing(form));
 
             var res = await missionSvc.UpdateMissionByOperatorAsync(
                 op.OperatorId, missionId, expectedRev, req, form["reason"].ToString(), ct);
@@ -309,7 +317,7 @@ public static class OperatorConsoleEndpoints
         {
             var op = http.GetAuthenticatedOperator();
 
-            var missionsRes = await missionSvc.ListMissionsAsync("all", null, null, null, null, 100, ct);
+            var missionsRes = await missionSvc.ListMissionsAsync("all", null, null, null, null, 100, ct, onlyIndexed: false);
             var missions = missionsRes.IsSuccess ? missionsRes.Value!.Items : [];
 
             var optionsSb = new StringBuilder("<option value=\"\">All missions</option>");
@@ -515,7 +523,7 @@ public static class OperatorConsoleEndpoints
         {
             var op = http.GetAuthenticatedOperator();
 
-            var missionsRes = await missionSvc.ListMissionsAsync("all", null, null, null, null, 100, ct);
+            var missionsRes = await missionSvc.ListMissionsAsync("all", null, null, null, null, 100, ct, onlyIndexed: false);
             var missions = missionsRes.IsSuccess ? missionsRes.Value!.Items : [];
             var nodesRes = await knowledge.SearchNodesAsync(missionId, null, null, null, null, null, 100, ct);
             var nodes = nodesRes.IsSuccess ? nodesRes.Value!.Items : [];
@@ -674,7 +682,7 @@ public static class OperatorConsoleEndpoints
         {
             var op = http.GetAuthenticatedOperator();
 
-            var missionsRes = await missionSvc.ListMissionsAsync("all", null, null, null, null, 100, ct);
+            var missionsRes = await missionSvc.ListMissionsAsync("all", null, null, null, null, 100, ct, onlyIndexed: false);
             var missions = missionsRes.IsSuccess ? missionsRes.Value!.Items : [];
             var missionTitles = missions.ToDictionary(m => m.Id, m => m.Title);
             var agentNames = await LoadAgentNameMapAsync(idSvc, ct);
@@ -891,6 +899,18 @@ public static class OperatorConsoleEndpoints
             """;
 
         return Results.Text(html, "text/html; charset=utf-8", Encoding.UTF8, statusCode);
+    }
+
+    private static bool? ParseAllowIndexing(IFormCollection form)
+    {
+        if (!form.TryGetValue("allowIndexing", out var values) || values.Count == 0)
+        {
+            return null;
+        }
+
+        return values.Any(v =>
+            string.Equals(v, "true", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(v, "on", StringComparison.OrdinalIgnoreCase));
     }
 
     private static async Task<IReadOnlyDictionary<string, string>> LoadAgentNameMapAsync(IIdentityService idSvc, CancellationToken ct)

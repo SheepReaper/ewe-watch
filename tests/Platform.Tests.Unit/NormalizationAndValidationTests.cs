@@ -144,6 +144,13 @@ public sealed class NormalizationAndValidationTests
             new UpdateMissionRequest(),
             out _, out _, out _, out _, out _, out _, out _);
         Assert.NotNull(emptyPatch);
+
+        Assert.True(createReq.AllowIndexing);
+        var allowIndexingPatch = new UpdateMissionRequest(AllowIndexing: false);
+        Assert.Null(RequestValidation.ValidateUpdateMission(
+            allowIndexingPatch,
+            out _, out _, out _, out _, out _, out _, out _));
+        Assert.Empty(allowIndexingPatch.Validate(new ValidationContext(allowIndexingPatch)));
     }
 
     [Fact]

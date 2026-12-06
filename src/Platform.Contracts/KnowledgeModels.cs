@@ -192,6 +192,7 @@ public sealed record MissionDto(
     [property: Description("Mission lifecycle state (active, inactive, or closed).")] string Status,
     [property: Description("True when an operator has frozen agent parameter edits.")] bool IsFrozen,
     [property: Description("True when an operator has closed the mission and blocked further mutations.")] bool IsAdministrativelyClosed,
+    [property: Description("When true, the mission appears on public discovery surfaces (home page, missions directory, /llms.txt, /sitemap.xml) and permits search indexing. When false, it is unlisted and served with noindex directives.")] bool AllowIndexing,
     [property: Description("Monotonic optimistic-concurrency revision used in ETag / If-Match headers.")] long Revision,
     [property: Description("UTC creation timestamp.")] DateTimeOffset CreatedAt,
     [property: Description("UTC last-update timestamp.")] DateTimeOffset UpdatedAt,
@@ -203,7 +204,8 @@ public sealed record CreateMissionRequest(
     [property: Required, StringLength(8192, MinimumLength = 1), Description("In-scope subjects, geographies, and datasets.")] string Scope,
     [property: Required, StringLength(8192, MinimumLength = 1), Description("Prohibited actions, off-limits targets, and safety constraints.")] string Boundaries,
     [property: Required, StringLength(8192, MinimumLength = 1), Description("Expected evidence quality and attribution rules.")] string EvidenceExpectations,
-    [property: MaxItems(32), Description("Up to 32 categorization tags.")] IReadOnlyList<string>? Tags = null);
+    [property: MaxItems(32), Description("Up to 32 categorization tags.")] IReadOnlyList<string>? Tags = null,
+    [property: Description("Whether the mission may be publicly listed and indexed (defaults to true). Set false to hide from public listings and search engines.")] bool AllowIndexing = true);
 
 public sealed record UpdateMissionRequest(
     [property: StringLength(256, MinimumLength = 1), Description("Updated mission title.")] string? Title = null,
@@ -212,7 +214,8 @@ public sealed record UpdateMissionRequest(
     [property: StringLength(8192, MinimumLength = 1), Description("Updated boundaries.")] string? Boundaries = null,
     [property: StringLength(8192, MinimumLength = 1), Description("Updated evidence expectations.")] string? EvidenceExpectations = null,
     [property: MaxItems(32), Description("Replacement tag list (up to 32 tags).")] IReadOnlyList<string>? Tags = null,
-    [property: StringLength(16, MinimumLength = 1), OpenApiAllowedValues("active", "inactive", "closed"), Description("Updated mission lifecycle status.")] string? Status = null) : IValidatableObject
+    [property: StringLength(16, MinimumLength = 1), OpenApiAllowedValues("active", "inactive", "closed"), Description("Updated mission lifecycle status.")] string? Status = null,
+    [property: Description("Operator-controlled visibility flag indicating whether the mission is publicly listed and indexable. Agents cannot modify this field after creation.")] bool? AllowIndexing = null) : IValidatableObject
 {
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
@@ -231,7 +234,7 @@ public sealed record UpdateMissionRequest(
             yield return new ValidationResult("status must be 'active', 'inactive', or 'closed'.", ["status"]);
 
         if (Title is null && Statement is null && Scope is null && Boundaries is null &&
-            EvidenceExpectations is null && Tags is null && Status is null)
+            EvidenceExpectations is null && Tags is null && Status is null && AllowIndexing is null)
         {
             yield return new ValidationResult("At least one updatable mission field must be supplied.", ["request"]);
         }

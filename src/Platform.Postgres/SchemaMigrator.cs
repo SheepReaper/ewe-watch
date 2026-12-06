@@ -9,7 +9,7 @@ namespace Platform.Postgres;
 public sealed class SchemaMigrator(NpgsqlDataSource dataSource)
 {
     private const long MigrationAdvisoryLockKey = 78349102001L;
-    public const int ExpectedSchemaVersion = 3;
+    public const int ExpectedSchemaVersion = 4;
 
     private readonly NpgsqlDataSource _dataSource = dataSource;
 

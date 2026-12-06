@@ -35,6 +35,7 @@ public static class MessageEndpoints
             var res = await messages.PollMessagesAsync(missionId, authorId, tag, since, cursor, limit ?? 50, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
 
+            HttpResultHelpers.AddVaryAccept(http);
             if (HttpResultHelpers.WantsHtml(http.Request))
             {
                 return SemanticHtmlRenderer.RenderMessages(missionId, res.Value!);

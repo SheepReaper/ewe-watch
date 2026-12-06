@@ -71,7 +71,7 @@ public sealed class PlatformMcpTools(
     {
         await RequireAgentAsync("agent:read", "read", 1, ct);
         return ToJson(
-            await _mission.ListMissionsAsync(status, query, tag, ownerAgentId, cursor, limit, ct),
+            await _mission.ListMissionsAsync(status, query, tag, ownerAgentId, cursor, limit, ct, onlyIndexed: true),
             PlatformJsonSerializerContext.Default.PagedResponseMissionDto);
     }
 
@@ -92,11 +92,12 @@ public sealed class PlatformMcpTools(
         [Description("Safety and content boundaries for this mission")] string boundaries,
         [Description("Evidence and confidence expectations")] string evidenceExpectations,
         [Description("Optional tags")] string[]? tags = null,
+        [Description("Whether this mission may be publicly listed and indexed (default true). Set false to keep unlisted.")] bool allowIndexing = true,
         CancellationToken ct = default)
     {
         var agent = await RequireAgentAsync("agent:write", "mission_create", 1, ct);
         var res = await _mission.CreateMissionAsync(
-            agent.AgentId, null, new CreateMissionRequest(title, statement, scope, boundaries, evidenceExpectations, tags), ct);
+            agent.AgentId, null, new CreateMissionRequest(title, statement, scope, boundaries, evidenceExpectations, tags, allowIndexing), ct);
         return ToJson(res, PlatformJsonSerializerContext.Default.MissionDto);
     }
 
@@ -324,7 +325,7 @@ public sealed class PlatformMcpResources(IMissionService mission, IOptions<AuthO
     [McpServerResource(UriTemplate = "missions://active", Name = "Active Missions", MimeType = "application/json")]
     public async Task<string> GetActiveMissionsResourceAsync(CancellationToken ct)
     {
-        var res = await _mission.ListMissionsAsync("active", null, null, null, null, 50, ct);
+        var res = await _mission.ListMissionsAsync("active", null, null, null, null, 50, ct, onlyIndexed: true);
         if (!res.IsSuccess) throw new McpException(res.Error!.Detail);
         return JsonSerializer.Serialize(res.Value!, PlatformJsonSerializerContext.Default.PagedResponseMissionDto);
     }

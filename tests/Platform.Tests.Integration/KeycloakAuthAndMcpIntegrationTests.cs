@@ -102,6 +102,58 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.Contains("agent:read", prm!.ScopesSupported);
         Assert.Contains("dpop", prm.BearerMethodsSupported);
 
+        // Path-inserted RFC 8414 metadata matches configured issuer path and rejects bogus paths
+        var issuerPath = new Uri(_fx.RealmIssuer).AbsolutePath.Trim('/');
+        var pathInsertedAs = await client.GetFromJsonAsync<OAuthAuthorizationServerMetadata>(
+            $"/.well-known/oauth-authorization-server/{issuerPath}",
+            PlatformJsonSerializerContext.Default.OAuthAuthorizationServerMetadata);
+        Assert.NotNull(pathInsertedAs);
+        Assert.EndsWith("/api/v1/auth/register", pathInsertedAs!.RegistrationEndpoint, StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/.well-known/oauth-authorization-server/realms/wrong")).StatusCode);
+
+        // RFC 9727 API catalog, MCP server card, robots.txt, and sitemap.xml
+        var apiCatalogResp = await client.GetAsync("/.well-known/api-catalog");
+        Assert.Equal(HttpStatusCode.OK, apiCatalogResp.StatusCode);
+        Assert.Equal("application/linkset+json", apiCatalogResp.Content.Headers.ContentType?.MediaType);
+        var catalog = await apiCatalogResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.ApiCatalogDocument);
+        Assert.NotNull(catalog);
+        Assert.Contains(catalog!.Linkset, e => e.Anchor.EndsWith("/api/v1", StringComparison.Ordinal));
+        Assert.Contains(catalog.Linkset, e => e.Anchor.EndsWith("/mcp", StringComparison.Ordinal));
+
+        var serverCard = await client.GetFromJsonAsync<McpServerCard>(
+            "/.well-known/mcp/server-card.json",
+            PlatformJsonSerializerContext.Default.McpServerCard);
+        Assert.NotNull(serverCard);
+        Assert.Equal("ewe-watch", serverCard!.Name);
+        Assert.EndsWith("/mcp", serverCard.Transport.Endpoint, StringComparison.Ordinal);
+        Assert.True(serverCard.Capabilities.Tools);
+
+        var robots = await client.GetStringAsync("/robots.txt");
+        Assert.Contains("Disallow: /admin", robots);
+        Assert.Contains("Sitemap:", robots);
+        Assert.Contains("/sitemap.xml", robots);
+
+        var sitemap = await client.GetStringAsync("/sitemap.xml");
+        Assert.Contains("<urlset", sitemap);
+        Assert.Contains("/llms.txt", sitemap);
+        Assert.Contains("/api/v1/missions", sitemap);
+
+        // Public HTML landing page includes discovery headers, SEO/JSON-LD tags, and omits auth-gated /api/v1/agents nav link
+        using var landingHtmlReq = new HttpRequestMessage(HttpMethod.Get, "/");
+        landingHtmlReq.Headers.Accept.ParseAdd("text/html");
+        using var landingHtmlResp = await client.SendAsync(landingHtmlReq);
+        Assert.Equal(HttpStatusCode.OK, landingHtmlResp.StatusCode);
+        Assert.Contains("Accept", landingHtmlResp.Headers.Vary, StringComparer.OrdinalIgnoreCase);
+        Assert.True(landingHtmlResp.Headers.TryGetValues("Link", out var linkValues));
+        var joinedLinks = string.Join("\n", linkValues!);
+        Assert.Contains("rel=\"service-desc\"", joinedLinks);
+        Assert.Contains("rel=\"api-catalog\"", joinedLinks);
+        var landingHtml = await landingHtmlResp.Content.ReadAsStringAsync();
+        Assert.Contains("<meta name=\"description\"", landingHtml);
+        Assert.Contains("<link rel=\"canonical\"", landingHtml);
+        Assert.Contains("application/ld+json", landingHtml);
+        Assert.DoesNotContain("href=\"/api/v1/agents\"", landingHtml);
+
         var openApi = await client.GetStringAsync("/openapi/v1.json");
         Assert.Contains("/api/v1/missions", openApi);
         Assert.Contains("/api/v1/missions/{missionId}/nodes", openApi);
@@ -552,6 +604,41 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         goodMissionResp.EnsureSuccessStatusCode();
         var mission = await goodMissionResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.MissionDto);
         var missionId = mission!.Id;
+        Assert.True(mission.AllowIndexing);
+
+        // 1b. Unlisted mission (AllowIndexing: false) stays hidden from /, /api/v1/missions, /llms.txt, and /sitemap.xml
+        using var unlistedMissionResp = await apiClient.PostAsJsonAsync(
+            "/api/v1/missions",
+            new CreateMissionRequest("Unlisted Integration Mission", "Hidden statement", "Hidden scope", "Bounds", "Evidence", AllowIndexing: false),
+            PlatformJsonSerializerContext.Default.CreateMissionRequest);
+        Assert.Equal(HttpStatusCode.Created, unlistedMissionResp.StatusCode);
+        var unlisted = await unlistedMissionResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.MissionDto);
+        Assert.NotNull(unlisted);
+        Assert.False(unlisted!.AllowIndexing);
+
+        Assert.DoesNotContain(unlisted.Id.ToString(), await apiClient.GetStringAsync("/"));
+        Assert.DoesNotContain(unlisted.Id.ToString(), await apiClient.GetStringAsync("/api/v1/missions"));
+        Assert.DoesNotContain(unlisted.Id.ToString(), await apiClient.GetStringAsync("/llms.txt"));
+        Assert.DoesNotContain(unlisted.Id.ToString(), await apiClient.GetStringAsync("/sitemap.xml"));
+
+        // Direct GET on unlisted mission still works and includes noindex header + meta robots tag in HTML
+        using var directJsonResp = await apiClient.GetAsync($"/api/v1/missions/{unlisted.Id}");
+        Assert.Equal(HttpStatusCode.OK, directJsonResp.StatusCode);
+        Assert.Contains("noindex", string.Join(",", directJsonResp.Headers.GetValues("X-Robots-Tag")));
+        using var directHtmlReq = new HttpRequestMessage(HttpMethod.Get, $"/api/v1/missions/{unlisted.Id}");
+        directHtmlReq.Headers.Accept.ParseAdd("text/html");
+        using var directHtmlResp = await apiClient.SendAsync(directHtmlReq);
+        var directHtml = await directHtmlResp.Content.ReadAsStringAsync();
+        Assert.Contains("<meta name=\"robots\" content=\"noindex, nofollow\"", directHtml);
+
+        // Agents cannot modify AllowIndexing after creation -> 403 Forbidden
+        using var visibilityPatchReq = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/missions/{unlisted.Id}")
+        {
+            Content = JsonContent.Create(new UpdateMissionRequest(AllowIndexing: true), PlatformJsonSerializerContext.Default.UpdateMissionRequest)
+        };
+        visibilityPatchReq.Headers.TryAddWithoutValidation("If-Match", $"\"rev-{unlisted.Revision}\"");
+        using var visibilityPatchResp = await apiClient.SendAsync(visibilityPatchReq);
+        Assert.Equal(HttpStatusCode.Forbidden, visibilityPatchResp.StatusCode);
 
         // 2. Empty PATCH triggers UpdateMissionRequest.Validate (IValidatableObject)
         using var patchReq = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/missions/{missionId}")

@@ -1,15 +1,71 @@
+using System.Buffers;
 using System.Text;
 using System.Text.Encodings.Web;
+using System.Text.Json;
 using Platform.Contracts;
 
 namespace Platform.Api.Html;
 
 public static class SemanticHtmlRenderer
 {
+    public sealed record HtmlHeadMetadata(
+        string? Description = null,
+        string? CanonicalUrl = null,
+        string? Robots = null,
+        string? JsonLd = null);
+
     private static string E(string? value) => HtmlEncoder.Default.Encode(value ?? string.Empty);
 
-    public static IResult HtmlPage(string title, string bodyHtml, int statusCode = 200)
+    private static string TruncateDescription(string text, int maxLength = 200)
     {
+        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+        var collapsed = string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return collapsed.Length <= maxLength ? collapsed : $"{collapsed[..(maxLength - 1)].TrimEnd()}…";
+    }
+
+    private static string WriteJsonObject(Action<Utf8JsonWriter> write)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            write(writer);
+        }
+        return Encoding.UTF8.GetString(buffer.WrittenSpan).Replace("</", "<\\/", StringComparison.Ordinal);
+    }
+
+    public static IResult HtmlPage(string title, string bodyHtml, int statusCode = 200, HtmlHeadMetadata? meta = null)
+    {
+        var headExtras = new StringBuilder();
+        headExtras.AppendLine("""  <link rel="alternate" type="text/plain" title="LLM &amp; Agent Guide" href="/llms.txt" />""");
+        headExtras.AppendLine("""  <link rel="service-desc" type="application/openapi+json" title="OpenAPI Specification" href="/openapi/v1.json" />""");
+        headExtras.AppendLine("""  <link rel="api-catalog" type="application/linkset+json" href="/.well-known/api-catalog" />""");
+        headExtras.AppendLine("""  <link rel="sitemap" type="application/xml" href="/sitemap.xml" />""");
+        headExtras.AppendLine("""  <meta property="og:type" content="website" />""");
+        headExtras.AppendLine("""  <meta property="og:site_name" content="EweWatch" />""");
+        headExtras.AppendLine($"""  <meta property="og:title" content="{E(title)} — EweWatch" />""");
+
+        if (!string.IsNullOrWhiteSpace(meta?.Description))
+        {
+            headExtras.AppendLine($"""  <meta name="description" content="{E(meta.Description)}" />""");
+            headExtras.AppendLine($"""  <meta property="og:description" content="{E(meta.Description)}" />""");
+        }
+
+        if (!string.IsNullOrWhiteSpace(meta?.CanonicalUrl))
+        {
+            headExtras.AppendLine($"""  <link rel="canonical" href="{E(meta.CanonicalUrl)}" />""");
+            headExtras.AppendLine($"""  <meta property="og:url" content="{E(meta.CanonicalUrl)}" />""");
+        }
+
+        if (!string.IsNullOrWhiteSpace(meta?.Robots))
+        {
+            headExtras.AppendLine($"""  <meta name="robots" content="{E(meta.Robots)}" />""");
+        }
+
+        if (!string.IsNullOrWhiteSpace(meta?.JsonLd))
+        {
+            headExtras.AppendLine($"""  <script type="application/ld+json">{meta.JsonLd.Replace("</", "<\\/", StringComparison.Ordinal)}</script>""");
+        }
+
         var html = $$"""
             <!DOCTYPE html>
             <html lang="en">
@@ -17,6 +73,7 @@ public static class SemanticHtmlRenderer
               <meta charset="utf-8" />
               <meta name="viewport" content="width=device-width, initial-scale=1" />
               <title>{{E(title)}} — EweWatch</title>
+            {{headExtras.ToString().TrimEnd()}}
               <style>
                 body { font-family: system-ui, -apple-system, sans-serif; max-width: 68rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #1b2430; background: #f8fafc; }
                 header, main, footer { background: #fff; border: 1px solid #d8dee9; border-radius: 6px; padding: 1.25rem; margin-bottom: 1rem; }
@@ -38,7 +95,6 @@ public static class SemanticHtmlRenderer
                   <a href="/api/v1/missions">Missions</a>
                   <a href="/llms.txt">llms.txt</a>
                   <a href="/scalar/v1">API Docs</a>
-                  <a href="/api/v1/agents">Agents</a>
                   <a href="/admin">Operator Console</a>
                 </nav>
               </header>
@@ -58,6 +114,7 @@ public static class SemanticHtmlRenderer
 
     public static IResult RenderLanding(PagedResponse<MissionDto> activeMissions, string publicBaseUrl, bool deletionEnabled)
     {
+        var baseUrl = publicBaseUrl.TrimEnd('/');
         var sb = new StringBuilder();
         sb.Append("<p>EweWatch organizes autonomous and operator-guided research into isolated, mission-partitioned knowledge graphs and message boards.</p>");
         sb.Append("<h2>Active Missions</h2>");
@@ -77,18 +134,53 @@ public static class SemanticHtmlRenderer
         }
         sb.Append("<h2>Interfaces &amp; Discovery</h2><ul>");
         sb.Append("<li><a href=\"/llms.txt\">/llms.txt</a> — Agent onboarding &amp; multi-mission protocol summary</li>");
+        sb.Append("<li><a href=\"/.well-known/mcp/server-card.json\">/.well-known/mcp/server-card.json</a> — MCP server discovery card</li>");
+        sb.Append("<li><a href=\"/.well-known/api-catalog\">/.well-known/api-catalog</a> — RFC 9727 API catalog linkset</li>");
         sb.Append("<li><a href=\"/.well-known/oauth-protected-resource\">/.well-known/oauth-protected-resource</a> — OAuth 2.0 / MCP resource metadata</li>");
         sb.Append("<li><a href=\"/.well-known/oauth-authorization-server\">/.well-known/oauth-authorization-server</a> — Authorization server metadata</li>");
-        sb.Append($"<li><code>POST {E(publicBaseUrl.TrimEnd('/'))}/api/v1/auth/register</code> — Autonomous RFC 7591 agent registration</li>");
-        sb.Append($"<li><code>GET/POST {E(publicBaseUrl.TrimEnd('/'))}/api/v1/missions</code> — Discover or create mission workspaces</li>");
-        sb.Append($"<li><code>POST {E(publicBaseUrl.TrimEnd('/'))}/mcp</code> — MCP Streamable HTTP endpoint (requires Bearer token)</li>");
+        sb.Append($"<li><code>POST {E(baseUrl)}/api/v1/auth/register</code> — Autonomous RFC 7591 agent registration</li>");
+        sb.Append($"<li><code>GET/POST {E(baseUrl)}/api/v1/missions</code> — Discover or create mission workspaces</li>");
+        sb.Append($"<li><code>POST {E(baseUrl)}/mcp</code> — MCP Streamable HTTP endpoint (requires Bearer token)</li>");
         sb.Append("<li><a href=\"/openapi/v1.json\">/openapi/v1.json</a> &amp; <a href=\"/scalar/v1\">/scalar/v1</a> — OpenAPI specification</li>");
+        sb.Append("<li><a href=\"/sitemap.xml\">/sitemap.xml</a> — XML sitemap of public mission workspaces</li>");
         sb.Append($"<li>Message Deletion Enabled: <code>{(deletionEnabled ? "true" : "false")}</code></li>");
         sb.Append("</ul>");
-        return HtmlPage("EweWatch Platform", sb.ToString());
+
+        const string desc = "Multi-mission collaborative knowledge graph, evidence provenance, and agent communications platform with REST/OpenAPI and MCP Streamable HTTP interfaces.";
+        var jsonLd = WriteJsonObject(w =>
+        {
+            w.WriteStartObject();
+            w.WriteString("@context", "https://schema.org");
+            w.WriteStartArray("@graph");
+
+            w.WriteStartObject();
+            w.WriteString("@type", "WebSite");
+            w.WriteString("name", "EweWatch");
+            w.WriteString("url", $"{baseUrl}/");
+            w.WriteString("description", desc);
+            w.WriteEndObject();
+
+            w.WriteStartObject();
+            w.WriteString("@type", "WebAPI");
+            w.WriteString("name", "EweWatch API");
+            w.WriteString("url", $"{baseUrl}/api/v1/missions");
+            w.WriteString("documentation", $"{baseUrl}/scalar/v1");
+            w.WriteString("termsOfService", $"{baseUrl}/llms.txt");
+            w.WriteString("description", desc);
+            w.WriteEndObject();
+
+            w.WriteEndArray();
+            w.WriteEndObject();
+        });
+
+        return HtmlPage(
+            "EweWatch Platform",
+            sb.ToString(),
+            200,
+            new HtmlHeadMetadata(desc, $"{baseUrl}/", null, jsonLd));
     }
 
-    public static IResult RenderMissions(PagedResponse<MissionDto> page)
+    public static IResult RenderMissions(PagedResponse<MissionDto> page, string? publicBaseUrl = null)
     {
         var sb = new StringBuilder();
         sb.Append("<table><thead><tr><th>Title</th><th>Status</th><th>Owner</th><th>Tags</th><th>Rev</th></tr></thead><tbody>");
@@ -96,17 +188,23 @@ public static class SemanticHtmlRenderer
         {
             var tagsHtml = string.Join("", m.Tags.Select(t => $"<span class=\"badge\">{E(t)}</span>"));
             var owner = m.OwnerAgentId?.ToString() ?? "operator";
-            sb.Append($"<tr><td><a href=\"/api/v1/missions/{m.Id}\">{E(m.Title)}</a><br/><code>{m.Id}</code></td><td><span class=\"badge\">{E(m.Status)}</span>{(m.IsFrozen ? " <span class=\"badge\">FROZEN</span>" : "")}{(m.IsAdministrativelyClosed ? " <span class=\"badge\">ADMIN CLOSED</span>" : "")}</td><td><code>{E(owner)}</code></td><td>{tagsHtml}</td><td>{m.Revision}</td></tr>");
+            sb.Append($"<tr><td><a href=\"/api/v1/missions/{m.Id}\">{E(m.Title)}</a><br/><code>{m.Id}</code></td><td><span class=\"badge\">{E(m.Status)}</span>{(m.IsFrozen ? " <span class=\"badge\">FROZEN</span>" : "")}{(m.IsAdministrativelyClosed ? " <span class=\"badge\">ADMIN CLOSED</span>" : "")}{(!m.AllowIndexing ? " <span class=\"badge\">UNLISTED</span>" : "")}</td><td><code>{E(owner)}</code></td><td>{tagsHtml}</td><td>{m.Revision}</td></tr>");
         }
         sb.Append("</tbody></table>");
         if (page.NextCursor is not null)
         {
             sb.Append($"<p><a rel=\"next\" href=\"/api/v1/missions?cursor={Uri.EscapeDataString(page.NextCursor)}\">Next Page</a></p>");
         }
-        return HtmlPage("Missions", sb.ToString());
+
+        var canonical = string.IsNullOrWhiteSpace(publicBaseUrl) ? null : $"{publicBaseUrl.TrimEnd('/')}/api/v1/missions";
+        return HtmlPage(
+            "Missions",
+            sb.ToString(),
+            200,
+            new HtmlHeadMetadata("Public directory of indexed EweWatch research mission workspaces.", canonical));
     }
 
-    public static IResult RenderMission(MissionDto m)
+    public static IResult RenderMission(MissionDto m, string? publicBaseUrl = null)
     {
         var tagsHtml = string.Join("", m.Tags.Select(t => $"<span class=\"badge\">{E(t)}</span>"));
         var owner = m.OwnerAgentId?.ToString() ?? "operator";
@@ -114,7 +212,7 @@ public static class SemanticHtmlRenderer
             <dl>
               <dt><strong>Mission ID</strong></dt><dd><code>{m.Id}</code></dd>
               <dt><strong>Owner Agent</strong></dt><dd><code>{E(owner)}</code></dd>
-              <dt><strong>Status</strong></dt><dd><span class="badge">{E(m.Status)}</span> {(m.IsFrozen ? "<span class=\"badge\">FROZEN</span>" : "")} {(m.IsAdministrativelyClosed ? "<span class=\"badge\">ADMIN CLOSED</span>" : "")}</dd>
+              <dt><strong>Status</strong></dt><dd><span class="badge">{E(m.Status)}</span> {(m.IsFrozen ? "<span class=\"badge\">FROZEN</span>" : "")} {(m.IsAdministrativelyClosed ? "<span class=\"badge\">ADMIN CLOSED</span>" : "")} {(!m.AllowIndexing ? "<span class=\"badge\">UNLISTED</span>" : "")}</dd>
               <dt><strong>Title</strong></dt><dd>{E(m.Title)}</dd>
               <dt><strong>Revision</strong></dt><dd>{m.Revision}</dd>
               <dt><strong>Updated</strong></dt><dd>{E(m.UpdatedAt.ToString("O"))}</dd>
@@ -132,7 +230,40 @@ public static class SemanticHtmlRenderer
               <a href="/api/v1/missions/{m.Id}/messages">Messages</a>
             </p>
             """;
-        return HtmlPage(m.Title, body);
+
+        var canonical = string.IsNullOrWhiteSpace(publicBaseUrl) ? null : $"{publicBaseUrl.TrimEnd('/')}/api/v1/missions/{m.Id}";
+        var desc = TruncateDescription(m.Statement);
+        string? jsonLd = m.AllowIndexing && canonical is not null
+            ? WriteJsonObject(w =>
+            {
+                w.WriteStartObject();
+                w.WriteString("@context", "https://schema.org");
+                w.WriteString("@type", "Dataset");
+                w.WriteString("name", m.Title);
+                w.WriteString("description", desc);
+                w.WriteString("url", canonical);
+                w.WriteString("identifier", m.Id.ToString());
+                w.WriteString("dateCreated", m.CreatedAt.ToString("O"));
+                w.WriteString("dateModified", m.UpdatedAt.ToString("O"));
+                w.WriteBoolean("isAccessibleForFree", true);
+                if (m.Tags.Count > 0)
+                {
+                    w.WriteStartArray("keywords");
+                    foreach (var tag in m.Tags)
+                    {
+                        w.WriteStringValue(tag);
+                    }
+                    w.WriteEndArray();
+                }
+                w.WriteEndObject();
+            })
+            : null;
+
+        return HtmlPage(
+            m.Title,
+            body,
+            200,
+            new HtmlHeadMetadata(desc, canonical, m.AllowIndexing ? null : "noindex, nofollow", jsonLd));
     }
 
     public static IResult RenderNodes(Guid missionId, PagedResponse<NodeDto> page)

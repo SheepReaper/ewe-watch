@@ -124,7 +124,7 @@ public interface IMissionService
 {
     Task<ServiceResult<MissionDto>> CreateMissionAsync(Guid? ownerAgentId, Guid? operatorId, CreateMissionRequest request, CancellationToken ct);
     Task<ServiceResult<MissionDto>> GetMissionAsync(Guid missionId, CancellationToken ct);
-    Task<ServiceResult<PagedResponse<MissionDto>>> ListMissionsAsync(string? status, string? query, string? tag, Guid? ownerAgentId, string? cursor, int limit, CancellationToken ct);
+    Task<ServiceResult<PagedResponse<MissionDto>>> ListMissionsAsync(string? status, string? query, string? tag, Guid? ownerAgentId, string? cursor, int limit, CancellationToken ct, bool onlyIndexed = false);
     Task<ServiceResult<MissionDto>> UpdateMissionByAgentAsync(Guid agentId, Guid missionId, long expectedRevision, UpdateMissionRequest request, CancellationToken ct);
     Task<ServiceResult<MissionDto>> UpdateMissionByOperatorAsync(Guid operatorId, Guid missionId, long expectedRevision, UpdateMissionRequest request, string? reason, CancellationToken ct);
     Task<ServiceResult<MissionDto>> ModerateMissionAsync(Guid operatorId, Guid missionId, OperatorMissionModerationRequest request, CancellationToken ct);

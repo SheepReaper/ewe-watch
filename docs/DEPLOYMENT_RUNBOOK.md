@@ -88,7 +88,7 @@ Interactive Scalar API documentation is available at `https://watch.sheepreaper.
 
 ## 4. Schema Migrations & Compatibility
 - `migrations` executes `Platform.Migrations` with PostgreSQL advisory lock `78349102001` (`pg_advisory_lock`).
-- `Platform.Api` readiness probe (`/health/ready`) fails with HTTP `503` if the database schema version does not match `SchemaMigrator.ExpectedSchemaVersion`.
+- `Platform.Api` readiness probe (`/health/ready`) fails with HTTP `503` if the database schema version does not match `SchemaMigrator.ExpectedSchemaVersion` (currently `4`, including `0004_mission_indexing.sql` for per-mission `allow_indexing`).
 
 ## 5. Backups & Restore Drills
 - Run encrypted backups via [backup.sh](../deploy/scripts/backup.sh):

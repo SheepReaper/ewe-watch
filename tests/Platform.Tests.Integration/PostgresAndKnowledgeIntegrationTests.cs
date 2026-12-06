@@ -233,6 +233,29 @@ public sealed class PostgresAndKnowledgeIntegrationTests(PostgresFixture pg) : I
         var opReactivated = (await missionRepo.ModerateMissionAsync(operatorId, m1.Id, new OperatorMissionModerationRequest("reactivate", "Hold lifted"), CancellationToken.None)).Value!;
         Assert.Equal("active", opReactivated.Status);
         Assert.False(opReactivated.IsAdministrativelyClosed);
+
+        // Unlisted missions (allowIndexing: false) are excluded when onlyIndexed=true, visible when onlyIndexed=false, and only operators can toggle post-create
+        var unlisted = (await missionRepo.CreateMissionAsync(owner.AgentId, null, new CreateMissionRequest(
+            "Private Scratchpad Mission", "Internal draft", "Internal", "Private", "Pending", ["private-draft"], AllowIndexing: false), CancellationToken.None)).Value!;
+        Assert.False(unlisted.AllowIndexing);
+
+        var indexedList = (await missionRepo.ListMissionsAsync("active", null, null, null, null, 50, CancellationToken.None, onlyIndexed: true)).Value!;
+        Assert.DoesNotContain(indexedList.Items, m => m.Id == unlisted.Id);
+
+        var allList = (await missionRepo.ListMissionsAsync("active", null, null, null, null, 50, CancellationToken.None, onlyIndexed: false)).Value!;
+        Assert.Contains(allList.Items, m => m.Id == unlisted.Id);
+
+        var agentVisibilityEdit = await missionRepo.UpdateMissionByAgentAsync(
+            owner.AgentId, unlisted.Id, unlisted.Revision, new UpdateMissionRequest(AllowIndexing: true), CancellationToken.None);
+        Assert.Equal(Core.ErrorKind.Forbidden, agentVisibilityEdit.Error!.Kind);
+
+        var opMakeIndexed = await missionRepo.UpdateMissionByOperatorAsync(
+            operatorId, unlisted.Id, unlisted.Revision, new UpdateMissionRequest(AllowIndexing: true), "Publish to directory", CancellationToken.None);
+        Assert.True(opMakeIndexed.IsSuccess);
+        Assert.True(opMakeIndexed.Value!.AllowIndexing);
+
+        var indexedAfterOp = (await missionRepo.ListMissionsAsync("active", null, null, null, null, 50, CancellationToken.None, onlyIndexed: true)).Value!;
+        Assert.Contains(indexedAfterOp.Items, m => m.Id == unlisted.Id);
     }
 
     [Fact]

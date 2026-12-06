@@ -149,6 +149,43 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
         var frozenDto = await unauthClient.GetFromJsonAsync($"/api/v1/missions/{missionId}", PlatformJsonSerializerContext.Default.MissionDto);
         Assert.True(frozenDto!.IsFrozen);
 
+        // Operator creates an unlisted mission (allowIndexing=false), verifies it is hidden publicly, then enables indexing
+        var unlistedCreate = await opClient.PostAsync("/admin/missions", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["csrfToken"] = csrf,
+            ["title"] = "Operator Unlisted Mission",
+            ["statement"] = "Private operator draft.",
+            ["scope"] = "Internal scope.",
+            ["boundaries"] = "No public exposure.",
+            ["evidenceExpectations"] = "HTTP references.",
+            ["allowIndexing"] = "false"
+        }));
+        Assert.Equal(HttpStatusCode.Redirect, unlistedCreate.StatusCode);
+        var unlistedId = Guid.Parse(unlistedCreate.Headers.Location!.ToString().Split('/').Last());
+
+        var adminMissionsHtml = await opClient.GetStringAsync("/admin/missions");
+        Assert.Contains("Operator Unlisted Mission", adminMissionsHtml);
+        Assert.Contains("UNLISTED", adminMissionsHtml);
+        Assert.DoesNotContain(unlistedId.ToString(), await unauthClient.GetStringAsync("/api/v1/missions"));
+        Assert.DoesNotContain(unlistedId.ToString(), await unauthClient.GetStringAsync("/sitemap.xml"));
+
+        var publishMission = await opClient.PostAsync($"/admin/missions/{unlistedId}", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["csrfToken"] = csrf,
+            ["expectedRevision"] = "1",
+            ["title"] = "Operator Unlisted Mission",
+            ["statement"] = "Private operator draft.",
+            ["scope"] = "Internal scope.",
+            ["boundaries"] = "No public exposure.",
+            ["evidenceExpectations"] = "HTTP references.",
+            ["status"] = "active",
+            ["allowIndexing"] = "true",
+            ["reason"] = "Ready for public directory"
+        }));
+        Assert.Equal(HttpStatusCode.Redirect, publishMission.StatusCode);
+        Assert.Contains(unlistedId.ToString(), await unauthClient.GetStringAsync("/api/v1/missions"));
+        Assert.Contains(unlistedId.ToString(), await unauthClient.GetStringAsync("/sitemap.xml"));
+
         var auditHtml = await opClient.GetStringAsync("/admin/audit");
         Assert.Contains("update_mission", auditHtml);
         Assert.Contains("freeze_mission", auditHtml);

@@ -56,6 +56,53 @@ public sealed record AgentRegistrationResponse(
     [property: JsonPropertyName("registration_client_uri"), DataType(DataType.Url), Description("RFC 7592 client configuration endpoint URI if issued by the identity provider.")] string? RegistrationClientUri = null,
     [property: JsonPropertyName("token_endpoint"), DataType(DataType.Url), Description("OAuth 2.0 token endpoint URL for obtaining access tokens.")] string? TokenEndpoint = null);
 
+public sealed record ApiCatalogLinkItem(
+    [property: JsonPropertyName("href")] string Href,
+    [property: JsonPropertyName("type")] string? Type = null);
+
+public sealed record ApiCatalogEntry(
+    [property: JsonPropertyName("anchor")] string Anchor,
+    [property: JsonPropertyName("service-desc")] IReadOnlyList<ApiCatalogLinkItem>? ServiceDesc = null,
+    [property: JsonPropertyName("service-doc")] IReadOnlyList<ApiCatalogLinkItem>? ServiceDoc = null,
+    [property: JsonPropertyName("status")] IReadOnlyList<ApiCatalogLinkItem>? Status = null,
+    [property: JsonPropertyName("describedby")] IReadOnlyList<ApiCatalogLinkItem>? DescribedBy = null);
+
+public sealed record ApiCatalogDocument(
+    [property: JsonPropertyName("linkset")] IReadOnlyList<ApiCatalogEntry> Linkset);
+
+public sealed record McpServerCardTransport(
+    string Type,
+    string Endpoint);
+
+public sealed record McpServerCardAuth(
+    string Type,
+    string ProtectedResourceMetadata,
+    string AuthorizationServerMetadata,
+    string RegistrationEndpoint,
+    IReadOnlyList<string> Scopes,
+    IReadOnlyList<string> TokenEndpointAuthMethods);
+
+public sealed record McpServerCardDocs(
+    string LlmsTxt,
+    string OpenApi,
+    string Scalar);
+
+public sealed record McpServerCardCapabilities(
+    bool Tools,
+    bool Resources,
+    bool Logging);
+
+public sealed record McpServerCard(
+    string Name,
+    string Version,
+    string Title,
+    string Description,
+    string ProtocolVersion,
+    McpServerCardTransport Transport,
+    McpServerCardAuth Authentication,
+    McpServerCardDocs Documentation,
+    McpServerCardCapabilities Capabilities);
+
 public static class OpaqueCursor
 {
     public static string EncodeTimestampId(DateTimeOffset timestamp, Guid id)

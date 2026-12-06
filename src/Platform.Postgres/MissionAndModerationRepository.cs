@@ -73,10 +73,10 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO operations.missions
                 (id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
-                 status, is_frozen, is_administratively_closed, revision, created_at, updated_at, updated_by)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', FALSE, FALSE, 1, $9, $9, $10)
+                 status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at, updated_by)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', FALSE, FALSE, $11, 1, $9, $9, $10)
             RETURNING id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
-                      status, is_frozen, is_administratively_closed, revision, created_at, updated_at
+                      status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
             """, conn, tx);
         cmd.Parameters.AddWithValue(id);
         cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Uuid, Value = (object?)ownerAgentId ?? DBNull.Value });
@@ -88,6 +88,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
         cmd.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Text, tags);
         cmd.Parameters.AddWithValue(now);
         cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Uuid, Value = (object?)(operatorId ?? ownerAgentId) ?? DBNull.Value });
+        cmd.Parameters.AddWithValue(request.AllowIndexing);
 
         MissionDto created;
         await using (var reader = await cmd.ExecuteReaderAsync(ct))
@@ -110,7 +111,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
         await using var conn = await _dataSource.OpenConnectionAsync(ct);
         await using var cmd = new NpgsqlCommand("""
             SELECT id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
-                   status, is_frozen, is_administratively_closed, revision, created_at, updated_at
+                   status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
             FROM operations.missions
             WHERE id = $1
             """, conn);
@@ -127,7 +128,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
     }
 
     public async Task<ServiceResult<PagedResponse<MissionDto>>> ListMissionsAsync(
-        string? status, string? query, string? tag, Guid? ownerAgentId, string? cursor, int limit, CancellationToken ct)
+        string? status, string? query, string? tag, Guid? ownerAgentId, string? cursor, int limit, CancellationToken ct, bool onlyIndexed = false)
     {
         var take = Math.Clamp(limit, 1, 100);
         var hasCursor = OpaqueCursor.TryDecodeTimestampId(cursor, out var cursorTs, out var cursorId);
@@ -175,7 +176,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
         await using var conn = await _dataSource.OpenConnectionAsync(ct);
         await using var cmd = new NpgsqlCommand("""
             SELECT id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
-                   status, is_frozen, is_administratively_closed, revision, created_at, updated_at
+                   status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
             FROM operations.missions
             WHERE ($1::text IS NULL OR status = $1)
               AND ($2::uuid IS NULL OR owner_agent_id = $2)
@@ -186,6 +187,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                    OR statement ILIKE ('%' || $4 || '%')
                    OR scope ILIKE ('%' || $4 || '%'))
               AND (NOT $5 OR (updated_at, id) < ($6, $7))
+              AND (NOT $9 OR allow_indexing = TRUE)
             ORDER BY updated_at DESC, id DESC
             LIMIT $8
             """, conn);
@@ -197,6 +199,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
         cmd.Parameters.AddWithValue(hasCursor ? cursorTs : DateTimeOffset.UtcNow);
         cmd.Parameters.AddWithValue(hasCursor ? cursorId : Guid.Empty);
         cmd.Parameters.AddWithValue(take + 1);
+        cmd.Parameters.AddWithValue(onlyIndexed);
 
         var items = new List<MissionDto>(take + 1);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -221,6 +224,12 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
     public async Task<ServiceResult<MissionDto>> UpdateMissionByAgentAsync(
         Guid agentId, Guid missionId, long expectedRevision, UpdateMissionRequest request, CancellationToken ct)
     {
+        if (request.AllowIndexing.HasValue)
+        {
+            return ServiceResult<MissionDto>.Fail(new ServiceError(
+                ErrorKind.Forbidden, "Operator permission required", "Only a platform operator may change allowIndexing after a mission is created."));
+        }
+
         var errors = RequestValidation.ValidateUpdateMission(
             request, out var title, out var statement, out var scope, out var boundaries, out var expectations, out var tags, out var normStatus);
         if (errors is not null)
@@ -299,7 +308,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 updated_by = $10
             WHERE id = $1 AND revision = $11
             RETURNING id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
-                      status, is_frozen, is_administratively_closed, revision, created_at, updated_at
+                      status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
             """, conn, tx);
         cmd.Parameters.AddWithValue(missionId);
         cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)title ?? DBNull.Value });
@@ -367,6 +376,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 evidence_expectations = COALESCE($6, evidence_expectations),
                 tags = COALESCE($7, tags),
                 status = COALESCE($8, status),
+                allow_indexing = COALESCE($12, allow_indexing),
                 is_administratively_closed = CASE
                     WHEN $8 = 'closed' THEN TRUE
                     WHEN $8 IN ('active', 'inactive') THEN FALSE
@@ -377,7 +387,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 updated_by = $10
             WHERE id = $1 AND revision = $11
             RETURNING id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
-                      status, is_frozen, is_administratively_closed, revision, created_at, updated_at
+                      status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
             """, conn, tx);
         cmd.Parameters.AddWithValue(missionId);
         cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)title ?? DBNull.Value });
@@ -390,6 +400,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
         cmd.Parameters.AddWithValue(now);
         cmd.Parameters.AddWithValue(operatorId);
         cmd.Parameters.AddWithValue(expectedRevision);
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Boolean, Value = (object?)request.AllowIndexing ?? DBNull.Value });
 
         MissionDto updated;
         await using (var reader = await cmd.ExecuteReaderAsync(ct))
@@ -434,7 +445,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 updated_by = $4
             WHERE id = $1
             RETURNING id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
-                      status, is_frozen, is_administratively_closed, revision, created_at, updated_at
+                      status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
             """, conn, tx);
         cmd.Parameters.AddWithValue(missionId);
         cmd.Parameters.AddWithValue(action);
@@ -772,9 +783,10 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
             reader.GetString(8),
             reader.GetBoolean(9),
             reader.GetBoolean(10),
-            reader.GetInt64(11),
-            reader.GetFieldValue<DateTimeOffset>(12),
+            reader.GetBoolean(11),
+            reader.GetInt64(12),
             reader.GetFieldValue<DateTimeOffset>(13),
+            reader.GetFieldValue<DateTimeOffset>(14),
             PostgresHelpers.MissionLinks(id));
     }
 

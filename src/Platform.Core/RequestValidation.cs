@@ -360,7 +360,8 @@ public static partial class RequestValidation
         }
 
         if (title is null && statement is null && scope is null && boundaries is null &&
-            evidenceExpectations is null && normalizedTags is null && normalizedStatus is null && errors.Count == 0)
+            evidenceExpectations is null && normalizedTags is null && normalizedStatus is null &&
+            req.AllowIndexing is null && errors.Count == 0)
         {
             errors["request"] = ["At least one updatable mission field must be supplied."];
         }
