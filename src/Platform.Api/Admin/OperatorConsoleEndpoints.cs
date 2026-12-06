@@ -1,7 +1,9 @@
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using Microsoft.AspNetCore.OutputCaching;
 using Platform.Api.Auth;
+using Platform.Api.Endpoints;
 using Platform.Contracts;
 using Platform.Core;
 
@@ -173,7 +175,7 @@ public static class OperatorConsoleEndpoints
             return AdminPage(http, op, "Missions", sb.ToString());
         }).AllowAnonymous();
 
-        admin.MapPost("/missions", async (HttpContext http, IMissionService missionSvc, CancellationToken ct) =>
+        admin.MapPost("/missions", async (HttpContext http, IMissionService missionSvc, IOutputCacheStore outputCache, CancellationToken ct) =>
         {
             var op = http.GetAuthenticatedOperator();
             var form = await http.Request.ReadFormAsync(ct);
@@ -199,6 +201,7 @@ public static class OperatorConsoleEndpoints
                     $"<div class=\"card\"><p>{E(res.Error!.Title)}: {E(res.Error.Detail)}</p><p><a href=\"/admin/missions\">Back</a></p></div>", 400);
             }
 
+            await outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
             return Results.Redirect($"/admin/missions/{res.Value!.Id}");
         }).AllowAnonymous();
 
@@ -258,6 +261,7 @@ public static class OperatorConsoleEndpoints
             HttpContext http,
             Guid missionId,
             IMissionService missionSvc,
+            IOutputCacheStore outputCache,
             CancellationToken ct) =>
         {
             var op = http.GetAuthenticatedOperator();
@@ -287,6 +291,7 @@ public static class OperatorConsoleEndpoints
                     $"<div class=\"card\"><p>{E(res.Error!.Title)}: {E(res.Error.Detail)}</p><p><a href=\"/admin/missions/{missionId}\">Back</a></p></div>", 412);
             }
 
+            await outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
             return Results.Redirect($"/admin/missions/{missionId}");
         }).AllowAnonymous();
 
@@ -294,6 +299,7 @@ public static class OperatorConsoleEndpoints
             HttpContext http,
             Guid missionId,
             IMissionService missionSvc,
+            IOutputCacheStore outputCache,
             CancellationToken ct) =>
         {
             var op = http.GetAuthenticatedOperator();
@@ -305,6 +311,7 @@ public static class OperatorConsoleEndpoints
                 new OperatorMissionModerationRequest(form["action"].ToString(), form["reason"].ToString()),
                 ct);
             if (!res.IsSuccess) return Results.BadRequest(res.Error!.Detail);
+            await outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
             return Results.Redirect("/admin/missions");
         }).AllowAnonymous();
 

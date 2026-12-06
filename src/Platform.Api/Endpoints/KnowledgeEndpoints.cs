@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using Microsoft.AspNetCore.OutputCaching;
 using Microsoft.Extensions.Options;
 using Platform.Api.Auth;
 using Platform.Api.Html;
@@ -41,7 +42,8 @@ public static class KnowledgeEndpoints
         .WithDescription("Searches or lists mission workspaces. Supports cursor pagination and content negotiation for JSON or semantic HTML.")
         .Produces<PagedResponse<MissionDto>>(StatusCodes.Status200OK)
         .WithHtmlNegotiation()
-        .ProducesProblem(StatusCodes.Status400BadRequest);
+        .ProducesProblem(StatusCodes.Status400BadRequest)
+        .CacheOutput(OutputCachePolicies.PublicMissions);
 
         missions.MapGet("/{missionId:guid}", async (
             HttpContext http,
@@ -76,6 +78,7 @@ public static class KnowledgeEndpoints
             IMissionService missionService,
             IQuotaService quota,
             IOptions<QuotaOptions> qOpts,
+            IOutputCacheStore outputCache,
             CancellationToken ct) =>
         {
             var agent = http.GetAuthenticatedAgent();
@@ -84,6 +87,7 @@ public static class KnowledgeEndpoints
             var res = await missionService.CreateMissionAsync(agent.AgentId, null, req, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
 
+            await outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
             var m = res.Value!;
             http.Response.Headers.ETag = RequestValidation.FormatETag(m.Revision);
             http.Response.Headers.Location = $"/api/v1/missions/{m.Id}";
@@ -108,6 +112,7 @@ public static class KnowledgeEndpoints
             IMissionService missionService,
             IQuotaService quota,
             IOptions<QuotaOptions> qOpts,
+            IOutputCacheStore outputCache,
             CancellationToken ct) =>
         {
             var agent = http.GetAuthenticatedAgent();
@@ -119,9 +124,10 @@ public static class KnowledgeEndpoints
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
             var res = await missionService.UpdateMissionByAgentAsync(agent.AgentId, missionId, expectedRev, req, ct);
-            return res.IsSuccess
-                ? HttpResultHelpers.OkWithETag(http, res.Value!, res.Value!.Revision, PlatformJsonSerializerContext.Default.MissionDto)
-                : HttpResultHelpers.Problem(http, res.Error!);
+            if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
+
+            await outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
+            return HttpResultHelpers.OkWithETag(http, res.Value!, res.Value!.Revision, PlatformJsonSerializerContext.Default.MissionDto);
         })
         .RequireAuthorization("AgentWrite")
         .WithName("UpdateMission")

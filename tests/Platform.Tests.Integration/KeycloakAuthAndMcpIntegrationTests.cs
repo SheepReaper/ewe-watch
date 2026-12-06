@@ -114,10 +114,12 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.EndsWith("/api/v1/auth/register", pathInsertedAs.AgentAuth.RegisterUri, StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/.well-known/oauth-authorization-server/realms/wrong")).StatusCode);
 
-        // /auth.md returns markdown auth discovery guide
+        // /auth.md returns markdown auth discovery guide + public static Cache-Control
         using var authMdResp = await client.GetAsync("/auth.md");
         Assert.Equal(HttpStatusCode.OK, authMdResp.StatusCode);
         Assert.Equal("text/markdown", authMdResp.Content.Headers.ContentType?.MediaType);
+        Assert.True(authMdResp.Headers.CacheControl?.Public);
+        Assert.Equal(TimeSpan.FromSeconds(300), authMdResp.Headers.CacheControl?.MaxAge);
         var authMd = await authMdResp.Content.ReadAsStringAsync();
         Assert.Contains("# EweWatch auth.md", authMd);
         Assert.Contains("/api/v1/auth/register", authMd);
@@ -131,9 +133,10 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.Contains(catalog!.Linkset, e => e.Anchor.EndsWith("/api/v1", StringComparison.Ordinal));
         Assert.Contains(catalog.Linkset, e => e.Anchor.EndsWith("/mcp", StringComparison.Ordinal));
 
-        var serverCard = await client.GetFromJsonAsync<McpServerCard>(
-            "/.well-known/mcp/server-card.json",
-            PlatformJsonSerializerContext.Default.McpServerCard);
+        using var serverCardResp = await client.GetAsync("/.well-known/mcp/server-card.json");
+        Assert.Equal(HttpStatusCode.OK, serverCardResp.StatusCode);
+        Assert.True(serverCardResp.Headers.CacheControl?.Public);
+        var serverCard = await serverCardResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.McpServerCard);
         Assert.NotNull(serverCard);
         Assert.Equal("ewe-watch", serverCard!.ServerInfo.Name);
         Assert.Equal("1.0.0", serverCard.ServerInfo.Version);
@@ -170,11 +173,13 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.Contains("/llms.txt", sitemap);
         Assert.Contains("/api/v1/missions", sitemap);
 
-        // Public HTML landing page includes discovery headers, SEO/JSON-LD/Search/ARD tags, and omits auth-gated /api/v1/agents nav link
+        // Public HTML landing page includes discovery headers, SEO/JSON-LD/Search/ARD tags, no public edge caching, and omits auth-gated /api/v1/agents nav link
         using var landingHtmlReq = new HttpRequestMessage(HttpMethod.Get, "/");
         landingHtmlReq.Headers.Accept.ParseAdd("text/html");
         using var landingHtmlResp = await client.SendAsync(landingHtmlReq);
         Assert.Equal(HttpStatusCode.OK, landingHtmlResp.StatusCode);
+        Assert.Equal("text/html", landingHtmlResp.Content.Headers.ContentType?.MediaType);
+        Assert.False(landingHtmlResp.Headers.CacheControl?.Public ?? false);
         Assert.Contains("Accept", landingHtmlResp.Headers.Vary, StringComparer.OrdinalIgnoreCase);
         Assert.True(landingHtmlResp.Headers.TryGetValues("Link", out var linkValues));
         var joinedLinks = string.Join("\n", linkValues!);
@@ -189,17 +194,25 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.Contains("application/ld+json", landingHtml);
         Assert.DoesNotContain("href=\"/api/v1/agents\"", landingHtml);
 
-        // Markdown content negotiation on / returns text/markdown + x-markdown-tokens + agent front-matter
+        // Markdown and JSON content negotiation on / stay isolated despite output caching
         using var landingMdReq = new HttpRequestMessage(HttpMethod.Get, "/");
         landingMdReq.Headers.Accept.ParseAdd("text/markdown");
         using var landingMdResp = await client.SendAsync(landingMdReq);
         Assert.Equal(HttpStatusCode.OK, landingMdResp.StatusCode);
         Assert.Equal("text/markdown", landingMdResp.Content.Headers.ContentType?.MediaType);
+        Assert.False(landingMdResp.Headers.CacheControl?.Public ?? false);
         Assert.True(landingMdResp.Headers.TryGetValues("x-markdown-tokens", out _));
         Assert.Contains("Accept", landingMdResp.Headers.Vary, StringComparer.OrdinalIgnoreCase);
         var landingMd = await landingMdResp.Content.ReadAsStringAsync();
         Assert.Contains("/.well-known/search?q={query}", landingMd);
         Assert.Contains("# EweWatch Platform", landingMd);
+
+        using var landingJsonReq = new HttpRequestMessage(HttpMethod.Get, "/");
+        landingJsonReq.Headers.Accept.ParseAdd("application/json");
+        using var landingJsonResp = await client.SendAsync(landingJsonReq);
+        Assert.Equal(HttpStatusCode.OK, landingJsonResp.StatusCode);
+        Assert.Equal("application/json", landingJsonResp.Content.Headers.ContentType?.MediaType);
+        Assert.False(landingJsonResp.Headers.CacheControl?.Public ?? false);
 
         var openApi = await client.GetStringAsync("/openapi/v1.json");
         Assert.Contains("/api/v1/missions", openApi);
@@ -644,6 +657,11 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
             Assert.True(doc.RootElement.TryGetProperty("errors", out var errs) && errs.EnumerateObject().Any());
         }
 
+        // Warm public output caches before creating a new mission to prove 'missions' tag eviction
+        _ = await apiClient.GetStringAsync("/");
+        _ = await apiClient.GetStringAsync("/api/v1/missions");
+        _ = await apiClient.GetStringAsync("/sitemap.xml");
+
         using var goodMissionResp = await apiClient.PostAsJsonAsync(
             "/api/v1/missions",
             new CreateMissionRequest("Validation Mission", "Statement", "Scope", "Bounds", "Evidence"),
@@ -652,6 +670,9 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         var mission = await goodMissionResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.MissionDto);
         var missionId = mission!.Id;
         Assert.True(mission.AllowIndexing);
+        Assert.Contains(missionId.ToString(), await apiClient.GetStringAsync("/"));
+        Assert.Contains(missionId.ToString(), await apiClient.GetStringAsync("/api/v1/missions"));
+        Assert.Contains(missionId.ToString(), await apiClient.GetStringAsync("/sitemap.xml"));
 
         // 1b. Unlisted mission (AllowIndexing: false) stays hidden from /, /api/v1/missions, /llms.txt, and /sitemap.xml
         using var unlistedMissionResp = await apiClient.PostAsJsonAsync(

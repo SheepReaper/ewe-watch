@@ -144,6 +144,7 @@ builder.Services.AddProblemDetails(options =>
 });
 builder.Services.AddValidation();
 builder.Services.AddEweWatchOpenApi();
+builder.Services.AddEweWatchOutputCache();
 builder.Services.AddAuthentication(AgentBearerAuthenticationHandler.SchemeName)
     .AddScheme<AuthenticationSchemeOptions, AgentBearerAuthenticationHandler>(AgentBearerAuthenticationHandler.SchemeName, _ => { });
 
@@ -227,8 +228,9 @@ app.UseStaticFiles();
 app.UseAuthentication();
 app.UseAuthorization();
 app.UseOperatorSession();
+app.UseOutputCache();
 
-app.MapOpenApi().AllowAnonymous();
+app.MapOpenApi().AllowAnonymous().CacheOutput(OutputCachePolicies.StaticDiscovery);
 app.MapEweWatchScalar();
 
 app.MapDiscoveryEndpoints();

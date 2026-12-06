@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Text.Json;
+using Microsoft.AspNetCore.OutputCaching;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
@@ -18,7 +19,8 @@ public sealed class PlatformMcpTools(
     IMessageService messages,
     IMissionService mission,
     IQuotaService quota,
-    IOptions<QuotaOptions> quotaOpts)
+    IOptions<QuotaOptions> quotaOpts,
+    IOutputCacheStore outputCache)
 {
     private readonly IHttpContextAccessor _httpAccessor = httpAccessor;
     private readonly IKnowledgeService _knowledge = knowledge;
@@ -27,6 +29,7 @@ public sealed class PlatformMcpTools(
     private readonly IMissionService _mission = mission;
     private readonly IQuotaService _quota = quota;
     private readonly QuotaOptions _quotaOpts = quotaOpts.Value;
+    private readonly IOutputCacheStore _outputCache = outputCache;
 
     private async Task<AuthenticatedAgent> RequireAgentAsync(string scope, string quotaKind, long workUnits, CancellationToken ct)
     {
@@ -98,6 +101,7 @@ public sealed class PlatformMcpTools(
         var agent = await RequireAgentAsync("agent:write", "mission_create", 1, ct);
         var res = await _mission.CreateMissionAsync(
             agent.AgentId, null, new CreateMissionRequest(title, statement, scope, boundaries, evidenceExpectations, tags, allowIndexing), ct);
+        if (res.IsSuccess) await _outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
         return ToJson(res, PlatformJsonSerializerContext.Default.MissionDto);
     }
 
@@ -118,6 +122,7 @@ public sealed class PlatformMcpTools(
         var res = await _mission.UpdateMissionByAgentAsync(
             agent.AgentId, missionId, expectedRevision,
             new UpdateMissionRequest(title, statement, scope, boundaries, evidenceExpectations, tags, status), ct);
+        if (res.IsSuccess) await _outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
         return ToJson(res, PlatformJsonSerializerContext.Default.MissionDto);
     }
 
