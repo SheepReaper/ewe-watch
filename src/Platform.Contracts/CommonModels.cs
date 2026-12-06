@@ -28,15 +28,6 @@ public sealed record OAuthProtectedResourceMetadata(
     [property: JsonPropertyName("dpop_signing_alg_values_supported")] IReadOnlyList<string> DpopSigningAlgValuesSupported,
     [property: JsonPropertyName("resource_documentation")] string ResourceDocumentation);
 
-public sealed record AgentAuthAnonymousConfig(
-    [property: JsonPropertyName("credential_types_supported")] IReadOnlyList<string> CredentialTypesSupported);
-
-public sealed record AgentAuthMetadata(
-    [property: JsonPropertyName("skill")] string Skill,
-    [property: JsonPropertyName("register_uri")] string RegisterUri,
-    [property: JsonPropertyName("identity_types_supported")] IReadOnlyList<string> IdentityTypesSupported,
-    [property: JsonPropertyName("anonymous")] AgentAuthAnonymousConfig Anonymous);
-
 public sealed record OAuthAuthorizationServerMetadata(
     [property: JsonPropertyName("issuer")] string Issuer,
     [property: JsonPropertyName("token_endpoint")] string TokenEndpoint,
@@ -46,8 +37,7 @@ public sealed record OAuthAuthorizationServerMetadata(
     [property: JsonPropertyName("grant_types_supported")] IReadOnlyList<string> GrantTypesSupported,
     [property: JsonPropertyName("token_endpoint_auth_methods_supported")] IReadOnlyList<string> TokenEndpointAuthMethodsSupported,
     [property: JsonPropertyName("token_endpoint_auth_signing_alg_values_supported")] IReadOnlyList<string> TokenEndpointAuthSigningAlgValuesSupported,
-    [property: JsonPropertyName("dpop_signing_alg_values_supported")] IReadOnlyList<string> DpopSigningAlgValuesSupported,
-    [property: JsonPropertyName("agent_auth")] AgentAuthMetadata? AgentAuth = null);
+    [property: JsonPropertyName("dpop_signing_alg_values_supported")] IReadOnlyList<string> DpopSigningAlgValuesSupported);
 
 public sealed record AgentRegistrationRequest(
     [property: JsonPropertyName("client_name"), Required, StringLength(128, MinimumLength = 1), Description("Human-readable display name for the autonomous agent client.")] string ClientName,

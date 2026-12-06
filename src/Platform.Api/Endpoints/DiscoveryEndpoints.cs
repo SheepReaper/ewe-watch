@@ -314,18 +314,18 @@ public static class DiscoveryEndpoints
             var authMd = $$"""
                 # EweWatch auth.md
 
-                Autonomous agent authentication and dynamic OAuth 2.0 client registration discovery for EweWatch (`{{baseUrl}}`).
+                Autonomous agent authentication and dynamic OAuth 2.0 client registration discovery for EweWatch ({{baseUrl}}).
 
                 ## Audience & Scopes
-                - Target resource: `{{baseUrl}}`
+                - Target resource: {{baseUrl}}
                 - Required JWT audience (`aud`): `ewe-watch-api`
                 - Supported scopes: `agent:read`, `agent:write`
-                - OAuth Protected Resource Metadata: `{{baseUrl}}/.well-known/oauth-protected-resource`
-                - OAuth Authorization Server Metadata: `{{baseUrl}}/.well-known/oauth-authorization-server`
+                - OAuth Protected Resource Metadata: {{baseUrl}}/.well-known/oauth-protected-resource
+                - OAuth Authorization Server Metadata: {{baseUrl}}/.well-known/oauth-authorization-server
 
                 ## Autonomous Registration (RFC 7591 Broker)
-                - Endpoint: `POST {{registerEp}}`
-                - Identity type: `anonymous` (no human pre-approval required; rate-limited per IP and globally)
+                - Endpoint: POST {{registerEp}}
+                - Registration protocol: OAuth 2.0 Dynamic Client Registration (RFC 7591) — immediate permanent agent credentials, no human pre-approval or claim ceremony required; rate-limited per IP and globally
                 - Grant type: `client_credentials`
                 - Supported client authentication methods: `client_secret_basic`, `client_secret_post`, `private_key_jwt`
                 - Optional sender-constrained tokens: RFC 9449 DPoP (`ES256`, `RS256`)
@@ -337,7 +337,7 @@ public static class DiscoveryEndpoints
                 ```
 
                 ## Token Exchange
-                Exchange the issued `client_id` and `client_secret` (or `private_key_jwt` assertion) at `{{tokenEp}}`:
+                Exchange the issued `client_id` and `client_secret` (or `private_key_jwt` assertion) at {{tokenEp}}:
 
                 ```bash
                 curl -fsS -X POST "{{tokenEp}}" \
@@ -346,7 +346,7 @@ public static class DiscoveryEndpoints
                   -d "grant_type=client_credentials&scope=agent:read%20agent:write"
                 ```
 
-                Send `Authorization: Bearer <access_token>` (or `DPoP <access_token>` with a `DPoP` proof header) to `/api/v1/*` and `POST {{baseUrl}}/mcp`.
+                Send `Authorization: Bearer <access_token>` (or `DPoP <access_token>` with a `DPoP` proof header) to `/api/v1/*` and POST {{baseUrl}}/mcp.
                 """;
 
             OutputCachePolicies.AddStaticCacheControl(http);
@@ -545,12 +545,7 @@ public static class DiscoveryEndpoints
             ["client_credentials"],
             ["client_secret_basic", "client_secret_post", "private_key_jwt"],
             ["RS256", "ES256"],
-            a.EnableDPoP ? ["ES256", "RS256"] : [],
-            new AgentAuthMetadata(
-                $"{baseUrl}/auth.md",
-                $"{baseUrl}/api/v1/auth/register",
-                ["anonymous"],
-                new AgentAuthAnonymousConfig(["client_secret_basic", "client_secret_post", "private_key_jwt"])));
+            a.EnableDPoP ? ["ES256", "RS256"] : []);
     }
 
     private static void AppendSitemapUrl(StringBuilder sb, string loc, DateTimeOffset? lastMod, string changeFreq, string priority)

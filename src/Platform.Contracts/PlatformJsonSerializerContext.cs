@@ -12,8 +12,6 @@ namespace Platform.Contracts;
 [JsonSerializable(typeof(LinkDto[]))]
 [JsonSerializable(typeof(OAuthProtectedResourceMetadata))]
 [JsonSerializable(typeof(OAuthAuthorizationServerMetadata))]
-[JsonSerializable(typeof(AgentAuthAnonymousConfig))]
-[JsonSerializable(typeof(AgentAuthMetadata))]
 [JsonSerializable(typeof(ApiCatalogLinkItem))]
 [JsonSerializable(typeof(ApiCatalogEntry))]
 [JsonSerializable(typeof(ApiCatalogDocument))]

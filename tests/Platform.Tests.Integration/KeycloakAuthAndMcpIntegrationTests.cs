@@ -97,21 +97,20 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.Contains("EweWatch", llms);
         Assert.Contains("Message Deletion Enabled: false", llms);
 
-        var prm = await client.GetFromJsonAsync<OAuthProtectedResourceMetadata>("/.well-known/oauth-protected-resource", PlatformJsonSerializerContext.Default.OAuthProtectedResourceMetadata);
+        var prm = await client.GetFromJsonAsync("/.well-known/oauth-protected-resource", PlatformJsonSerializerContext.Default.OAuthProtectedResourceMetadata);
         Assert.NotNull(prm);
         Assert.Contains("agent:read", prm!.ScopesSupported);
         Assert.Contains("dpop", prm.BearerMethodsSupported);
 
         // Path-inserted RFC 8414 metadata matches configured issuer path and rejects bogus paths
         var issuerPath = new Uri(_fx.RealmIssuer).AbsolutePath.Trim('/');
-        var pathInsertedAs = await client.GetFromJsonAsync<OAuthAuthorizationServerMetadata>(
+        var pathInsertedAs = await client.GetFromJsonAsync(
             $"/.well-known/oauth-authorization-server/{issuerPath}",
             PlatformJsonSerializerContext.Default.OAuthAuthorizationServerMetadata);
         Assert.NotNull(pathInsertedAs);
         Assert.EndsWith("/api/v1/auth/register", pathInsertedAs!.RegistrationEndpoint, StringComparison.Ordinal);
-        Assert.NotNull(pathInsertedAs.AgentAuth);
-        Assert.EndsWith("/auth.md", pathInsertedAs.AgentAuth!.Skill, StringComparison.Ordinal);
-        Assert.EndsWith("/api/v1/auth/register", pathInsertedAs.AgentAuth.RegisterUri, StringComparison.Ordinal);
+        var rawAsJson = await client.GetStringAsync("/.well-known/oauth-authorization-server");
+        Assert.DoesNotContain("\"agent_auth\"", rawAsJson, StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/.well-known/oauth-authorization-server/realms/wrong")).StatusCode);
 
         // /auth.md returns markdown auth discovery guide + public static Cache-Control
@@ -122,6 +121,9 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.Equal(TimeSpan.FromSeconds(300), authMdResp.Headers.CacheControl?.MaxAge);
         var authMd = await authMdResp.Content.ReadAsStringAsync();
         Assert.Contains("# EweWatch auth.md", authMd);
+        Assert.Contains("RFC 7591", authMd);
+        Assert.DoesNotContain("Identity type: `anonymous`", authMd, StringComparison.Ordinal);
+        Assert.DoesNotContain("/.well-known/oauth-protected-resource`", authMd, StringComparison.Ordinal);
         Assert.Contains("/api/v1/auth/register", authMd);
 
         // RFC 9727 API catalog, SEP-1649 MCP server card, Agent Skills v0.2.0, ARD ai-catalog, robots.txt, and sitemap.xml
@@ -144,7 +146,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.EndsWith("/mcp", serverCard.Transport.Endpoint, StringComparison.Ordinal);
         Assert.NotNull(serverCard.Capabilities.Tools);
 
-        var skillsIndex = await client.GetFromJsonAsync<AgentSkillsIndex>(
+        var skillsIndex = await client.GetFromJsonAsync(
             "/.well-known/agent-skills/index.json",
             PlatformJsonSerializerContext.Default.AgentSkillsIndex);
         Assert.NotNull(skillsIndex);
