@@ -1,0 +1,16 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Platform.Api/Platform.Api.csproj" />
+    <Project Path="src/Platform.AppHost/Platform.AppHost.csproj" />
+    <Project Path="src/Platform.Contracts/Platform.Contracts.csproj" />
+    <Project Path="src/Platform.Core/Platform.Core.csproj" />
+    <Project Path="src/Platform.Migrations/Platform.Migrations.csproj" />
+    <Project Path="src/Platform.Postgres/Platform.Postgres.csproj" />
+    <Project Path="src/Platform.ServiceDefaults/Platform.ServiceDefaults.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Platform.Tests.AgentScenarios/Platform.Tests.AgentScenarios.csproj" />
+    <Project Path="tests/Platform.Tests.Integration/Platform.Tests.Integration.csproj" />
+    <Project Path="tests/Platform.Tests.Unit/Platform.Tests.Unit.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,50 @@
+# Build, publish, test, and SBOM outputs
+bin/
+obj/
+artifacts/
+publish/
+publish-*/
+TestResults/
+coverage/
+*.trx
+*.coverage
+*.coveragexml
+*.spdx.json
+
+# IDE, editor, and package artifacts
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+*.nupkg
+*.snupkg
+
+# Aspire, local configuration, secrets, and backups
+.aspire/
+appsettings.Local.json
+*.local.json
+.env
+.env.*
+!deploy/example.env
+*.secret
+*.key
+*.pem
+*.pfx
+deploy/secrets/*.txt
+!deploy/secrets/.gitkeep
+backups/
+
+# Logs, browser testing, and OS temp files
+*.log
+.playwright-cli/
+playwright-report/
+test-results/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.tmp
+*.bak

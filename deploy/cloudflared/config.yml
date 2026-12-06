@@ -1,0 +1,16 @@
+# Cloudflare Tunnel ingress template for EweWatch
+# Replace example.ewewatch.org with your public hostname, or mount rendered config.
+# Sole public ingress: no host-published ports on Swarm nodes.
+
+ingress:
+  - hostname: "${EWEWATCH_HOSTNAME:-knowledge.example.org}"
+    path: "^/auth(/.*)?$"
+    service: "http://keycloak:8080"
+    originRequest:
+      noTLSVerify: false
+
+  - hostname: "${EWEWATCH_HOSTNAME:-knowledge.example.org}"
+    service: "http://api:8080"
+
+  # Catch-all rejects any unmatched hostname or spoofed Host header
+  - service: "http_status:404"

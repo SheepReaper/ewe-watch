@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Platform.Contracts\Platform.Contracts.csproj" />
+    <ProjectReference Include="..\..\src\Platform.Core\Platform.Core.csproj" />
+  </ItemGroup>
+</Project>

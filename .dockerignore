@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+.git/
+.vs/
+.idea/
+TestResults/
+backups/
+publish*/
+*.user
+*.suo

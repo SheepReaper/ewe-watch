@@ -1,0 +1,147 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_postgres_superuser_password
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ../postgres/init-dbs.sh:/docker-entrypoint-initdb.d/01-init-dbs.sh:ro
+    secrets:
+      - db_postgres_superuser_password
+      - db_app_password
+      - db_keycloak_password
+    networks:
+      - backend_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      replicas: 1
+      # Pin stateful DB to a dedicated storage-backed Swarm node; never silently reschedule local volumes
+      placement:
+        constraints:
+          - node.labels.ewewatch.db == true
+
+  migrations:
+    image: ${EWEWATCH_MIGRATIONS_IMAGE:-ghcr.io/example/ewe-watch-migrations:1.0.0}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        export ConnectionStrings__ewewatch="Host=postgres;Port=5432;Database=ewewatch;Username=ewewatch_app;Password=$$(cat /run/secrets/db_app_password)"
+        exec ./Platform.Migrations
+    secrets:
+      - db_app_password
+    networks:
+      - backend_net
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 10
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.5.0
+    entrypoint: ["/bin/sh", "/opt/keycloak/entrypoint-wrapper.sh"]
+    command: ["start", "--import-realm"]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak_app
+      KC_BOOTSTRAP_ADMIN_USERNAME: bootstrap-admin
+      KC_HTTP_ENABLED: "true"
+      KC_HTTP_RELATIVE_PATH: /auth
+      KC_PROXY_HEADERS: xforwarded
+      KC_HOSTNAME: https://${EWEWATCH_HOSTNAME:-knowledge.example.org}/auth
+      KC_HOSTNAME_STRICT: "true"
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ../keycloak/ewe-watch-realm.json:/opt/keycloak/data/import/ewe-watch-realm.json:ro
+      - ../keycloak/entrypoint-wrapper.sh:/opt/keycloak/entrypoint-wrapper.sh:ro
+    secrets:
+      - db_keycloak_password
+      - kc_bootstrap_admin_password
+    networks:
+      - ingress_net
+      - backend_net
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && echo -e 'GET /auth/health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    deploy:
+      replicas: 1
+
+  api:
+    image: ${EWEWATCH_API_IMAGE:-ghcr.io/example/ewe-watch-api:1.0.0}
+    environment:
+      Auth__PublicBaseUrl: https://${EWEWATCH_HOSTNAME:-knowledge.example.org}
+      Auth__Issuer: https://${EWEWATCH_HOSTNAME:-knowledge.example.org}/auth/realms/ewe-watch
+      Auth__KeycloakInternalBaseUrl: http://keycloak:8080/auth
+      Auth__RequireHttpsMetadata: "true"
+      Communications__AllowMessageDeletion: "false"
+      ForwardedHeaders__KnownProxies: "10.0.0.0/8,172.16.0.0/12"
+      ConnectionStrings__ewewatch: "Host=postgres;Port=5432;Database=ewewatch;Username=ewewatch_app"
+      EWEWATCH_DB_PASSWORD_FILE: "/run/secrets/db_app_password"
+      Auth__OperatorClientSecretFile: "/run/secrets/operator_client_secret"
+    secrets:
+      - db_app_password
+      - operator_client_secret
+    networks:
+      - ingress_net
+      - backend_net
+    healthcheck:
+      test: ["CMD", "./Platform.Api", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      replicas: 2
+      update_config:
+        parallelism: 1
+        delay: 10s
+        order: start-first
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    command: ["tunnel", "--no-autoupdate", "--config", "/etc/cloudflared/config.yml", "run"]
+    environment:
+      TUNNEL_TOKEN_FILE: /run/secrets/cloudflared_token
+    volumes:
+      - ../cloudflared/config.yml:/etc/cloudflared/config.yml:ro
+    secrets:
+      - cloudflared_token
+    networks:
+      - ingress_net
+    deploy:
+      replicas: 2
+
+networks:
+  ingress_net:
+    driver: overlay
+    attachable: false
+  backend_net:
+    driver: overlay
+    internal: true
+
+volumes:
+  postgres_data:
+
+secrets:
+  db_postgres_superuser_password:
+    external: true
+  db_app_password:
+    external: true
+  db_keycloak_password:
+    external: true
+  kc_bootstrap_admin_password:
+    external: true
+  operator_client_secret:
+    external: true
+  cloudflared_token:
+    external: true
