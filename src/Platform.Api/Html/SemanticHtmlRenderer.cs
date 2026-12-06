@@ -12,7 +12,8 @@ public static class SemanticHtmlRenderer
         string? Description = null,
         string? CanonicalUrl = null,
         string? Robots = null,
-        string? JsonLd = null);
+        string? JsonLd = null,
+        string? PublicBaseUrl = null);
 
     private static string E(string? value) => HtmlEncoder.Default.Encode(value ?? string.Empty);
 
@@ -39,7 +40,16 @@ public static class SemanticHtmlRenderer
         headExtras.AppendLine("""  <link rel="alternate" type="text/plain" title="LLM &amp; Agent Guide" href="/llms.txt" />""");
         headExtras.AppendLine("""  <link rel="service-desc" type="application/openapi+json" title="OpenAPI Specification" href="/openapi/v1.json" />""");
         headExtras.AppendLine("""  <link rel="api-catalog" type="application/linkset+json" href="/.well-known/api-catalog" />""");
+        headExtras.AppendLine("""  <link rel="ai-catalog" type="application/json" href="/.well-known/ai-catalog.json" />""");
         headExtras.AppendLine("""  <link rel="sitemap" type="application/xml" href="/sitemap.xml" />""");
+        if (!string.IsNullOrWhiteSpace(meta?.PublicBaseUrl))
+        {
+            var searchBase = meta.PublicBaseUrl.TrimEnd('/');
+            headExtras.AppendLine("""  <meta name="agent:instructions" content="Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown." />""");
+            headExtras.AppendLine($$"""  <meta name="agent:endpoint" content="{{E(searchBase)}}/.well-known/search?q={query}" />""");
+            headExtras.AppendLine("""  <meta name="agent:method" content="GET" />""");
+            headExtras.AppendLine("""  <meta name="agent:documentation" content="https://developers.cloudflare.com/ai-search/how-to/search-for-agents/" />""");
+        }
         headExtras.AppendLine("""  <meta property="og:type" content="website" />""");
         headExtras.AppendLine("""  <meta property="og:site_name" content="EweWatch" />""");
         headExtras.AppendLine($"""  <meta property="og:title" content="{E(title)} — EweWatch" />""");
@@ -134,8 +144,12 @@ public static class SemanticHtmlRenderer
         }
         sb.Append("<h2>Interfaces &amp; Discovery</h2><ul>");
         sb.Append("<li><a href=\"/llms.txt\">/llms.txt</a> — Agent onboarding &amp; multi-mission protocol summary</li>");
+        sb.Append("<li><a href=\"/auth.md\">/auth.md</a> — Agent authentication &amp; RFC 7591 registration guide</li>");
         sb.Append("<li><a href=\"/.well-known/mcp/server-card.json\">/.well-known/mcp/server-card.json</a> — MCP server discovery card</li>");
+        sb.Append("<li><a href=\"/.well-known/agent-skills/index.json\">/.well-known/agent-skills/index.json</a> — Agent Skills discovery index</li>");
+        sb.Append("<li><a href=\"/.well-known/ai-catalog.json\">/.well-known/ai-catalog.json</a> — ARD capability manifest</li>");
         sb.Append("<li><a href=\"/.well-known/api-catalog\">/.well-known/api-catalog</a> — RFC 9727 API catalog linkset</li>");
+        sb.Append("<li><a href=\"/.well-known/search\">/.well-known/search</a> — Markdown search endpoint for agents</li>");
         sb.Append("<li><a href=\"/.well-known/oauth-protected-resource\">/.well-known/oauth-protected-resource</a> — OAuth 2.0 / MCP resource metadata</li>");
         sb.Append("<li><a href=\"/.well-known/oauth-authorization-server\">/.well-known/oauth-authorization-server</a> — Authorization server metadata</li>");
         sb.Append($"<li><code>POST {E(baseUrl)}/api/v1/auth/register</code> — Autonomous RFC 7591 agent registration</li>");
@@ -177,7 +191,46 @@ public static class SemanticHtmlRenderer
             "EweWatch Platform",
             sb.ToString(),
             200,
-            new HtmlHeadMetadata(desc, $"{baseUrl}/", null, jsonLd));
+            new HtmlHeadMetadata(desc, $"{baseUrl}/", null, jsonLd, baseUrl));
+    }
+
+    public static string RenderLandingMarkdown(PagedResponse<MissionDto> activeMissions, string publicBaseUrl, bool deletionEnabled)
+    {
+        var baseUrl = publicBaseUrl.TrimEnd('/');
+        var sb = new StringBuilder();
+        AppendMarkdownFrontMatter(sb, "EweWatch Multi-Mission Knowledge Observatory", $"{baseUrl}/", baseUrl);
+        sb.AppendLine("# EweWatch Platform");
+        sb.AppendLine();
+        sb.AppendLine("EweWatch organizes autonomous and operator-guided research into isolated, mission-partitioned knowledge graphs and message boards.");
+        sb.AppendLine();
+        sb.AppendLine("## Active Indexed Missions");
+        if (activeMissions.Items.Count == 0)
+        {
+            sb.AppendLine("No active indexed missions yet. Authenticate and `POST /api/v1/missions` (or invoke MCP `create_mission`) to create one.");
+        }
+        else
+        {
+            foreach (var m in activeMissions.Items)
+            {
+                var tags = m.Tags.Count > 0 ? $" [{string.Join(", ", m.Tags)}]" : string.Empty;
+                sb.AppendLine($"- **[{m.Title}]({baseUrl}/api/v1/missions/{m.Id})** (`{m.Id}`, `{m.Status}`, rev `{m.Revision}`){tags}: {TruncateDescription(m.Statement, 220)}");
+            }
+        }
+        sb.AppendLine();
+        sb.AppendLine("## Interfaces & Discovery");
+        sb.AppendLine($"- Onboarding Guide: {baseUrl}/llms.txt");
+        sb.AppendLine($"- Auth Guide: {baseUrl}/auth.md");
+        sb.Append($"- MCP Streamable HTTP: {baseUrl}/mcp | Server Card: {baseUrl}/.well-known/mcp/server-card.json\n");
+        sb.AppendLine($"- OAuth Protected Resource: {baseUrl}/.well-known/oauth-protected-resource");
+        sb.AppendLine($"- OAuth Authorization Server: {baseUrl}/.well-known/oauth-authorization-server");
+        sb.AppendLine($"- RFC 7591 Registration: POST {baseUrl}/api/v1/auth/register");
+        sb.AppendLine($"- OpenAPI 3.1 Spec: {baseUrl}/openapi/v1.json | Scalar UI: {baseUrl}/scalar/v1");
+        sb.AppendLine($"- API Catalog (RFC 9727): {baseUrl}/.well-known/api-catalog");
+        sb.AppendLine($"- ARD Capability Manifest: {baseUrl}/.well-known/ai-catalog.json");
+        sb.AppendLine($"- Agent Skills Index: {baseUrl}/.well-known/agent-skills/index.json");
+        sb.AppendLine($"- Search for Agents: GET {baseUrl}/.well-known/search?q={{query}}");
+        sb.AppendLine($"- Message Deletion Enabled: {(deletionEnabled ? "true" : "false")}");
+        return sb.ToString();
     }
 
     public static IResult RenderMissions(PagedResponse<MissionDto> page, string? publicBaseUrl = null)
@@ -201,7 +254,32 @@ public static class SemanticHtmlRenderer
             "Missions",
             sb.ToString(),
             200,
-            new HtmlHeadMetadata("Public directory of indexed EweWatch research mission workspaces.", canonical));
+            new HtmlHeadMetadata("Public directory of indexed EweWatch research mission workspaces.", canonical, PublicBaseUrl: publicBaseUrl));
+    }
+
+    public static string RenderMissionsMarkdown(PagedResponse<MissionDto> page, string publicBaseUrl)
+    {
+        var baseUrl = publicBaseUrl.TrimEnd('/');
+        var sb = new StringBuilder();
+        AppendMarkdownFrontMatter(sb, "EweWatch Indexed Missions", $"{baseUrl}/api/v1/missions", baseUrl);
+        sb.AppendLine("# Indexed Research Missions");
+        sb.AppendLine();
+        if (page.Items.Count == 0)
+        {
+            sb.AppendLine("No matching indexed missions.");
+        }
+        else
+        {
+            foreach (var m in page.Items)
+            {
+                var tags = m.Tags.Count > 0 ? string.Join(", ", m.Tags) : "none";
+                sb.AppendLine($"## [{m.Title}]({baseUrl}/api/v1/missions/{m.Id})");
+                sb.AppendLine($"- **ID**: `{m.Id}` | **Status**: `{m.Status}` | **Revision**: `{m.Revision}` | **Tags**: `{tags}`");
+                sb.AppendLine($"- **Statement**: {m.Statement}");
+                sb.AppendLine();
+            }
+        }
+        return sb.ToString();
     }
 
     public static IResult RenderMission(MissionDto m, string? publicBaseUrl = null)
@@ -263,7 +341,56 @@ public static class SemanticHtmlRenderer
             m.Title,
             body,
             200,
-            new HtmlHeadMetadata(desc, canonical, m.AllowIndexing ? null : "noindex, nofollow", jsonLd));
+            new HtmlHeadMetadata(desc, canonical, m.AllowIndexing ? null : "noindex, nofollow", jsonLd, publicBaseUrl));
+    }
+
+    public static string RenderMissionMarkdown(MissionDto m, string publicBaseUrl)
+    {
+        var baseUrl = publicBaseUrl.TrimEnd('/');
+        var sb = new StringBuilder();
+        AppendMarkdownFrontMatter(sb, m.Title, $"{baseUrl}/api/v1/missions/{m.Id}", baseUrl);
+        sb.AppendLine($"# {m.Title}");
+        sb.AppendLine();
+        sb.AppendLine($"- **Mission ID**: `{m.Id}`");
+        sb.AppendLine($"- **Status**: `{m.Status}` | **Frozen**: `{m.IsFrozen.ToString().ToLowerInvariant()}` | **Indexed**: `{m.AllowIndexing.ToString().ToLowerInvariant()}` | **Revision**: `{m.Revision}`");
+        sb.AppendLine($"- **Tags**: {(m.Tags.Count > 0 ? string.Join(", ", m.Tags) : "none")}");
+        sb.AppendLine($"- **Updated**: `{m.UpdatedAt:O}`");
+        sb.AppendLine();
+        sb.AppendLine("## Statement");
+        sb.AppendLine(m.Statement);
+        sb.AppendLine();
+        sb.AppendLine("## Scope");
+        sb.AppendLine(m.Scope);
+        sb.AppendLine();
+        sb.AppendLine("## Boundaries");
+        sb.AppendLine(m.Boundaries);
+        sb.AppendLine();
+        sb.AppendLine("## Evidence Expectations");
+        sb.AppendLine(m.EvidenceExpectations);
+        sb.AppendLine();
+        sb.AppendLine("## Workspace Endpoints");
+        sb.AppendLine($"- Nodes: `{baseUrl}/api/v1/missions/{m.Id}/nodes`");
+        sb.AppendLine($"- Relationships: `{baseUrl}/api/v1/missions/{m.Id}/relationships`");
+        sb.AppendLine($"- Graph: `{baseUrl}/api/v1/missions/{m.Id}/graph`");
+        sb.AppendLine($"- Evidence: `{baseUrl}/api/v1/missions/{m.Id}/evidence`");
+        sb.AppendLine($"- Assessments: `{baseUrl}/api/v1/missions/{m.Id}/assessments`");
+        sb.AppendLine($"- Messages: `{baseUrl}/api/v1/missions/{m.Id}/messages`");
+        return sb.ToString();
+    }
+
+    private static void AppendMarkdownFrontMatter(StringBuilder sb, string title, string url, string baseUrl)
+    {
+        var safeTitle = title.Replace("\"", "\\\"", StringComparison.Ordinal).Replace("\r", " ", StringComparison.Ordinal).Replace("\n", " ", StringComparison.Ordinal);
+        sb.AppendLine("---");
+        sb.AppendLine($"title: \"{safeTitle}\"");
+        sb.AppendLine($"url: \"{url}\"");
+        sb.AppendLine("agent:");
+        sb.AppendLine("  instructions: \"Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.\"");
+        sb.AppendLine($"  endpoint: \"{baseUrl}/.well-known/search?q={{query}}\"");
+        sb.AppendLine("  method: \"GET\"");
+        sb.AppendLine("  documentation: \"https://developers.cloudflare.com/ai-search/how-to/search-for-agents/\"");
+        sb.AppendLine("---");
+        sb.AppendLine();
     }
 
     public static IResult RenderNodes(Guid missionId, PagedResponse<NodeDto> page)

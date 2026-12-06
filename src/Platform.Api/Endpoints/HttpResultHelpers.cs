@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Platform.Api.Html;
@@ -13,6 +15,17 @@ public static class HttpResultHelpers
         var accept = req.Headers.Accept.ToString();
         return accept.Contains("text/html", StringComparison.OrdinalIgnoreCase) &&
                !accept.Contains("application/json", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool WantsMarkdown(HttpRequest req) =>
+        req.Headers.Accept.ToString().Contains("text/markdown", StringComparison.OrdinalIgnoreCase);
+
+    public static IResult MarkdownResult(HttpContext http, string markdown, int statusCode = 200)
+    {
+        AddVaryAccept(http);
+        var estimatedTokens = Math.Max(1, (markdown.Length + 3) / 4);
+        http.Response.Headers["x-markdown-tokens"] = estimatedTokens.ToString(CultureInfo.InvariantCulture);
+        return Results.Text(markdown, "text/markdown; charset=utf-8", Encoding.UTF8, statusCode);
     }
 
     public static void AddVaryAccept(HttpContext http)

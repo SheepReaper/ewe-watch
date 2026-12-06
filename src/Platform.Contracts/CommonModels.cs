@@ -28,6 +28,15 @@ public sealed record OAuthProtectedResourceMetadata(
     [property: JsonPropertyName("dpop_signing_alg_values_supported")] IReadOnlyList<string> DpopSigningAlgValuesSupported,
     [property: JsonPropertyName("resource_documentation")] string ResourceDocumentation);
 
+public sealed record AgentAuthAnonymousConfig(
+    [property: JsonPropertyName("credential_types_supported")] IReadOnlyList<string> CredentialTypesSupported);
+
+public sealed record AgentAuthMetadata(
+    [property: JsonPropertyName("skill")] string Skill,
+    [property: JsonPropertyName("register_uri")] string RegisterUri,
+    [property: JsonPropertyName("identity_types_supported")] IReadOnlyList<string> IdentityTypesSupported,
+    [property: JsonPropertyName("anonymous")] AgentAuthAnonymousConfig Anonymous);
+
 public sealed record OAuthAuthorizationServerMetadata(
     [property: JsonPropertyName("issuer")] string Issuer,
     [property: JsonPropertyName("token_endpoint")] string TokenEndpoint,
@@ -37,7 +46,8 @@ public sealed record OAuthAuthorizationServerMetadata(
     [property: JsonPropertyName("grant_types_supported")] IReadOnlyList<string> GrantTypesSupported,
     [property: JsonPropertyName("token_endpoint_auth_methods_supported")] IReadOnlyList<string> TokenEndpointAuthMethodsSupported,
     [property: JsonPropertyName("token_endpoint_auth_signing_alg_values_supported")] IReadOnlyList<string> TokenEndpointAuthSigningAlgValuesSupported,
-    [property: JsonPropertyName("dpop_signing_alg_values_supported")] IReadOnlyList<string> DpopSigningAlgValuesSupported);
+    [property: JsonPropertyName("dpop_signing_alg_values_supported")] IReadOnlyList<string> DpopSigningAlgValuesSupported,
+    [property: JsonPropertyName("agent_auth")] AgentAuthMetadata? AgentAuth = null);
 
 public sealed record AgentRegistrationRequest(
     [property: JsonPropertyName("client_name"), Required, StringLength(128, MinimumLength = 1), Description("Human-readable display name for the autonomous agent client.")] string ClientName,
@@ -87,12 +97,22 @@ public sealed record McpServerCardDocs(
     string OpenApi,
     string Scalar);
 
+public sealed record McpServerCardInfo(
+    string Name,
+    string Version,
+    string Title);
+
+public sealed record McpCapabilityDescriptor(
+    bool? ListChanged = null);
+
 public sealed record McpServerCardCapabilities(
-    bool Tools,
-    bool Resources,
-    bool Logging);
+    McpCapabilityDescriptor Tools,
+    McpCapabilityDescriptor Resources,
+    McpCapabilityDescriptor Prompts,
+    McpCapabilityDescriptor Logging);
 
 public sealed record McpServerCard(
+    McpServerCardInfo ServerInfo,
     string Name,
     string Version,
     string Title,
@@ -102,6 +122,33 @@ public sealed record McpServerCard(
     McpServerCardAuth Authentication,
     McpServerCardDocs Documentation,
     McpServerCardCapabilities Capabilities);
+
+public sealed record AgentSkillEntry(
+    string Name,
+    string Type,
+    string Description,
+    string Url,
+    string Digest);
+
+public sealed record AgentSkillsIndex(
+    [property: JsonPropertyName("$schema")] string Schema,
+    IReadOnlyList<AgentSkillEntry> Skills);
+
+public sealed record ArdHostInfo(
+    string DisplayName,
+    string Identifier);
+
+public sealed record ArdCatalogEntry(
+    string Identifier,
+    string DisplayName,
+    string Type,
+    string Url,
+    IReadOnlyList<string> RepresentativeQueries);
+
+public sealed record ArdCatalogDocument(
+    string SpecVersion,
+    ArdHostInfo Host,
+    IReadOnlyList<ArdCatalogEntry> Entries);
 
 public static class OpaqueCursor
 {

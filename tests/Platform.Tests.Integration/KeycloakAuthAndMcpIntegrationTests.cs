@@ -109,9 +109,20 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
             PlatformJsonSerializerContext.Default.OAuthAuthorizationServerMetadata);
         Assert.NotNull(pathInsertedAs);
         Assert.EndsWith("/api/v1/auth/register", pathInsertedAs!.RegistrationEndpoint, StringComparison.Ordinal);
+        Assert.NotNull(pathInsertedAs.AgentAuth);
+        Assert.EndsWith("/auth.md", pathInsertedAs.AgentAuth!.Skill, StringComparison.Ordinal);
+        Assert.EndsWith("/api/v1/auth/register", pathInsertedAs.AgentAuth.RegisterUri, StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/.well-known/oauth-authorization-server/realms/wrong")).StatusCode);
 
-        // RFC 9727 API catalog, MCP server card, robots.txt, and sitemap.xml
+        // /auth.md returns markdown auth discovery guide
+        using var authMdResp = await client.GetAsync("/auth.md");
+        Assert.Equal(HttpStatusCode.OK, authMdResp.StatusCode);
+        Assert.Equal("text/markdown", authMdResp.Content.Headers.ContentType?.MediaType);
+        var authMd = await authMdResp.Content.ReadAsStringAsync();
+        Assert.Contains("# EweWatch auth.md", authMd);
+        Assert.Contains("/api/v1/auth/register", authMd);
+
+        // RFC 9727 API catalog, SEP-1649 MCP server card, Agent Skills v0.2.0, ARD ai-catalog, robots.txt, and sitemap.xml
         var apiCatalogResp = await client.GetAsync("/.well-known/api-catalog");
         Assert.Equal(HttpStatusCode.OK, apiCatalogResp.StatusCode);
         Assert.Equal("application/linkset+json", apiCatalogResp.Content.Headers.ContentType?.MediaType);
@@ -124,21 +135,42 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
             "/.well-known/mcp/server-card.json",
             PlatformJsonSerializerContext.Default.McpServerCard);
         Assert.NotNull(serverCard);
-        Assert.Equal("ewe-watch", serverCard!.Name);
+        Assert.Equal("ewe-watch", serverCard!.ServerInfo.Name);
+        Assert.Equal("1.0.0", serverCard.ServerInfo.Version);
+        Assert.Equal("ewe-watch", serverCard.Name);
         Assert.EndsWith("/mcp", serverCard.Transport.Endpoint, StringComparison.Ordinal);
-        Assert.True(serverCard.Capabilities.Tools);
+        Assert.NotNull(serverCard.Capabilities.Tools);
+
+        var skillsIndex = await client.GetFromJsonAsync<AgentSkillsIndex>(
+            "/.well-known/agent-skills/index.json",
+            PlatformJsonSerializerContext.Default.AgentSkillsIndex);
+        Assert.NotNull(skillsIndex);
+        Assert.Equal("https://schemas.agentskills.io/discovery/0.2.0/schema.json", skillsIndex!.Schema);
+        var skillEntry = Assert.Single(skillsIndex.Skills);
+        var skillMdText = await client.GetStringAsync("/.well-known/agent-skills/ewe-watch/SKILL.md");
+        var expectedSkillDigest = $"sha256:{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(skillMdText)))}";
+        Assert.Equal(expectedSkillDigest, skillEntry.Digest);
+
+        using var ardResp = await client.GetAsync("/.well-known/ai-catalog.json");
+        Assert.Equal(HttpStatusCode.OK, ardResp.StatusCode);
+        Assert.Equal("*", ardResp.Headers.GetValues("Access-Control-Allow-Origin").Single());
+        var ard = await ardResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.ArdCatalogDocument);
+        Assert.NotNull(ard);
+        Assert.Equal("1.0", ard!.SpecVersion);
+        Assert.Contains(ard.Entries, e => e.Type == "application/mcp-server-card+json");
 
         var robots = await client.GetStringAsync("/robots.txt");
         Assert.Contains("Disallow: /admin", robots);
         Assert.Contains("Sitemap:", robots);
         Assert.Contains("/sitemap.xml", robots);
+        Assert.Contains("Agentmap:", robots);
 
         var sitemap = await client.GetStringAsync("/sitemap.xml");
         Assert.Contains("<urlset", sitemap);
         Assert.Contains("/llms.txt", sitemap);
         Assert.Contains("/api/v1/missions", sitemap);
 
-        // Public HTML landing page includes discovery headers, SEO/JSON-LD tags, and omits auth-gated /api/v1/agents nav link
+        // Public HTML landing page includes discovery headers, SEO/JSON-LD/Search/ARD tags, and omits auth-gated /api/v1/agents nav link
         using var landingHtmlReq = new HttpRequestMessage(HttpMethod.Get, "/");
         landingHtmlReq.Headers.Accept.ParseAdd("text/html");
         using var landingHtmlResp = await client.SendAsync(landingHtmlReq);
@@ -148,11 +180,26 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         var joinedLinks = string.Join("\n", linkValues!);
         Assert.Contains("rel=\"service-desc\"", joinedLinks);
         Assert.Contains("rel=\"api-catalog\"", joinedLinks);
+        Assert.Contains("rel=\"ai-catalog\"", joinedLinks);
         var landingHtml = await landingHtmlResp.Content.ReadAsStringAsync();
         Assert.Contains("<meta name=\"description\"", landingHtml);
         Assert.Contains("<link rel=\"canonical\"", landingHtml);
+        Assert.Contains("<link rel=\"ai-catalog\"", landingHtml);
+        Assert.Contains("<meta name=\"agent:endpoint\"", landingHtml);
         Assert.Contains("application/ld+json", landingHtml);
         Assert.DoesNotContain("href=\"/api/v1/agents\"", landingHtml);
+
+        // Markdown content negotiation on / returns text/markdown + x-markdown-tokens + agent front-matter
+        using var landingMdReq = new HttpRequestMessage(HttpMethod.Get, "/");
+        landingMdReq.Headers.Accept.ParseAdd("text/markdown");
+        using var landingMdResp = await client.SendAsync(landingMdReq);
+        Assert.Equal(HttpStatusCode.OK, landingMdResp.StatusCode);
+        Assert.Equal("text/markdown", landingMdResp.Content.Headers.ContentType?.MediaType);
+        Assert.True(landingMdResp.Headers.TryGetValues("x-markdown-tokens", out _));
+        Assert.Contains("Accept", landingMdResp.Headers.Vary, StringComparer.OrdinalIgnoreCase);
+        var landingMd = await landingMdResp.Content.ReadAsStringAsync();
+        Assert.Contains("/.well-known/search?q={query}", landingMd);
+        Assert.Contains("# EweWatch Platform", landingMd);
 
         var openApi = await client.GetStringAsync("/openapi/v1.json");
         Assert.Contains("/api/v1/missions", openApi);
@@ -621,7 +668,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.DoesNotContain(unlisted.Id.ToString(), await apiClient.GetStringAsync("/llms.txt"));
         Assert.DoesNotContain(unlisted.Id.ToString(), await apiClient.GetStringAsync("/sitemap.xml"));
 
-        // Direct GET on unlisted mission still works and includes noindex header + meta robots tag in HTML
+        // Direct GET on unlisted mission still works and includes noindex header + meta robots tag in HTML + markdown negotiation
         using var directJsonResp = await apiClient.GetAsync($"/api/v1/missions/{unlisted.Id}");
         Assert.Equal(HttpStatusCode.OK, directJsonResp.StatusCode);
         Assert.Contains("noindex", string.Join(",", directJsonResp.Headers.GetValues("X-Robots-Tag")));
@@ -630,6 +677,24 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         using var directHtmlResp = await apiClient.SendAsync(directHtmlReq);
         var directHtml = await directHtmlResp.Content.ReadAsStringAsync();
         Assert.Contains("<meta name=\"robots\" content=\"noindex, nofollow\"", directHtml);
+
+        using var directMdReq = new HttpRequestMessage(HttpMethod.Get, $"/api/v1/missions/{unlisted.Id}");
+        directMdReq.Headers.Accept.ParseAdd("text/markdown");
+        using var directMdResp = await apiClient.SendAsync(directMdReq);
+        Assert.Equal(HttpStatusCode.OK, directMdResp.StatusCode);
+        Assert.Equal("text/markdown", directMdResp.Content.Headers.ContentType?.MediaType);
+        Assert.Contains("noindex", string.Join(",", directMdResp.Headers.GetValues("X-Robots-Tag")));
+        Assert.Contains("# Unlisted Integration Mission", await directMdResp.Content.ReadAsStringAsync());
+
+        // Search for Agents (/.well-known/search) returns markdown matching indexed Validation Mission and excluding unlisted mission
+        using var searchResp = await apiClient.GetAsync("/.well-known/search?q=Validation");
+        Assert.Equal(HttpStatusCode.OK, searchResp.StatusCode);
+        Assert.Equal("text/markdown", searchResp.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("q", searchResp.Headers.GetValues("Accept-Query").Single());
+        var searchBody = await searchResp.Content.ReadAsStringAsync();
+        Assert.Contains("# Search results for: \"Validation\"", searchBody);
+        Assert.Contains(missionId.ToString(), searchBody);
+        Assert.DoesNotContain(unlisted.Id.ToString(), searchBody);
 
         // Agents cannot modify AllowIndexing after creation -> 403 Forbidden
         using var visibilityPatchReq = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/missions/{unlisted.Id}")

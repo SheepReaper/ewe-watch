@@ -31,6 +31,7 @@ public static class KnowledgeEndpoints
             var res = await missionService.ListMissionsAsync(status, q, tag, ownerId, cursor, limit ?? 50, ct, onlyIndexed: true);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
             HttpResultHelpers.AddVaryAccept(http);
+            if (HttpResultHelpers.WantsMarkdown(http.Request)) return HttpResultHelpers.MarkdownResult(http, SemanticHtmlRenderer.RenderMissionsMarkdown(res.Value!, authOpts.Value.PublicBaseUrl));
             if (HttpResultHelpers.WantsHtml(http.Request)) return SemanticHtmlRenderer.RenderMissions(res.Value!, authOpts.Value.PublicBaseUrl);
             return Results.Json(res.Value!, PlatformJsonSerializerContext.Default.PagedResponseMissionDto);
         })
@@ -56,6 +57,7 @@ public static class KnowledgeEndpoints
             {
                 http.Response.Headers["X-Robots-Tag"] = "noindex, nofollow";
             }
+            if (HttpResultHelpers.WantsMarkdown(http.Request)) return HttpResultHelpers.MarkdownResult(http, SemanticHtmlRenderer.RenderMissionMarkdown(res.Value!, authOpts.Value.PublicBaseUrl));
             if (HttpResultHelpers.WantsHtml(http.Request)) return SemanticHtmlRenderer.RenderMission(res.Value!, authOpts.Value.PublicBaseUrl);
             return HttpResultHelpers.OkWithETag(http, res.Value!, res.Value!.Revision, PlatformJsonSerializerContext.Default.MissionDto);
         })
