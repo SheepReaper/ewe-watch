@@ -1,97 +1,198 @@
-name: CI Aspire Build, Test & SBOM
+name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
+    tags: ['v*']
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
-  DOTNET_NOLOGO: "1"
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
 
 jobs:
-  test-and-aot-build:
-    runs-on: ubuntu-latest
+  checks:
+    name: Build, tests and deployment validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - name: Validate GitHub Actions syntax
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -shellcheck= -pyflakes=
+      - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('global.json', 'Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build managed binaries (retain AOT and trimming diagnostics)
+        run: dotnet build EweWatch.slnx -c Release -p:PublishAot=false
+      - name: Run all unit, integration and agent scenario tests
+        run: dotnet test --solution EweWatch.slnx -c Release --no-build -p:PublishAot=false
+      - name: Install pinned Aspire CLI
+        shell: bash
+        run: |
+          version=$(jq -r '.sdk.version' aspire.config.json)
+          curl -fsSL https://aspire.dev/install.sh -o "$RUNNER_TEMP/install-aspire.sh"
+          bash "$RUNNER_TEMP/install-aspire.sh" --version "$version"
+          echo "$HOME/.aspire/bin" >> "$GITHUB_PATH"
+      - name: Generate and validate deployment bundle from the AppHost
+        shell: bash
+        run: |
+          repository=${GITHUB_REPOSITORY,,}
+          env 'Parameters__registry-endpoint=ghcr.io' "Parameters__registry-repository=$repository" \
+            aspire publish --apphost src/Platform.AppHost/Platform.AppHost.csproj \
+            -o artifacts/aspire-publish --non-interactive
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || { echo 'Expected vMAJOR.MINOR.PATCH[-prerelease]'; exit 1; }
+            sed -i "s|ghcr.io/$repository/api:latest|ghcr.io/$repository/api:$GITHUB_REF_NAME|g; s|ghcr.io/$repository/migrations:latest|ghcr.io/$repository/migrations:$GITHUB_REF_NAME|g" artifacts/aspire-publish/compose.yml
+          fi
+          docker stack config -c artifacts/aspire-publish/compose.yml > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deployment-bundle
+          path: artifacts/aspire-publish/
+          retention-days: 14
+          if-no-files-found: error
 
-      - name: Install Native AOT build prerequisites
-        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
-
-      - name: Restore & Build
-        run: dotnet build EweWatch.slnx -c Release
-
-      - name: Run Unit, Integration & Agent Scenario Tests
-        run: dotnet test --solution EweWatch.slnx -c Release --no-build
-
-      - name: Verify Native AOT Publish (linux-x64)
-        run: dotnet publish src/Platform.Api/Platform.Api.csproj -c Release -r linux-x64 -o publish-x64
-
-  aspire-publish-and-push:
-    needs: test-and-aot-build
-    runs-on: ubuntu-latest
+  native-images:
+    name: Native AOT (${{ matrix.arch }})
+    needs: checks
+    # Normal PR/main runs stay managed. Manual runs validate AOT without publishing.
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - uses: actions/download-artifact@v4
         with:
-          global-json-file: global.json
-
-      - name: Install Aspire CLI
-        run: curl -sSL https://aspire.dev/install.sh | bash
-
-      - name: Set up QEMU & Docker Buildx
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to Container Registry (when pushing)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/login-action@v3
+          name: deployment-bundle
+          path: artifacts/aspire-publish
+      - name: Image names
+        shell: bash
+        run: echo "IMAGE_BASE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Generate Stack & Build Containers via Aspire CLI
+      - name: Build API once, natively
+        id: api
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: artifacts/aspire-publish/api.Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          push: ${{ startsWith(github.ref, 'refs/tags/') }}
+          tags: ${{ env.IMAGE_BASE }}/api:build-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_BASE }}/api:buildcache-${{ matrix.arch }}
+            type=gha,scope=api-${{ matrix.arch }}
+          cache-to: ${{ startsWith(github.ref, 'refs/tags/') && format('type=registry,ref={0}/api:buildcache-{1},mode=max', env.IMAGE_BASE, matrix.arch) || format('type=gha,scope=api-{0},mode=max', matrix.arch) }}
+          sbom: true
+          provenance: mode=max
+      - name: Smoke-test native API image before release promotion
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
         env:
-          Parameters__registry-endpoint: ${{ env.REGISTRY }}
-          Parameters__registry-repository: ${{ env.IMAGE_NAME }}
+          API_DIGEST: ${{ steps.api.outputs.digest }}
         run: |
-          aspire publish --apphost src/Platform.AppHost/Platform.AppHost.csproj -o artifacts/aspire-publish --non-interactive
-          aspire do build --apphost src/Platform.AppHost/Platform.AppHost.csproj --non-interactive
-
-      - name: Push Container Images via Aspire CLI
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+          id=$(docker run -d --rm -p 127.0.0.1::8080 \
+            -e 'ConnectionStrings__ewewatch=Host=127.0.0.1;Database=smoke;Username=smoke;Password=smoke' \
+            "$IMAGE_BASE/api@$API_DIGEST")
+          trap 'docker logs "$id"; docker stop "$id"' EXIT
+          endpoint="http://$(docker port "$id" 8080/tcp)"
+          curl --fail --silent --show-error --retry 20 --retry-connrefused --retry-delay 1 "$endpoint/health/live"
+          curl --fail --silent --show-error "$endpoint/.well-known/mcp/server-card.json" | jq -e '.serverInfo.name == "ewe-watch"'
+      - name: Build migrations once, natively
+        id: migrations
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: artifacts/aspire-publish/migrations.Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          push: ${{ startsWith(github.ref, 'refs/tags/') }}
+          tags: ${{ env.IMAGE_BASE }}/migrations:build-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_BASE }}/migrations:buildcache-${{ matrix.arch }}
+            type=gha,scope=migrations-${{ matrix.arch }}
+          cache-to: ${{ startsWith(github.ref, 'refs/tags/') && format('type=registry,ref={0}/migrations:buildcache-{1},mode=max', env.IMAGE_BASE, matrix.arch) || format('type=gha,scope=migrations-{0},mode=max', matrix.arch) }}
+          sbom: true
+          provenance: mode=max
+      - name: Record exact image digests
+        if: startsWith(github.ref, 'refs/tags/')
         env:
-          Parameters__registry-endpoint: ${{ env.REGISTRY }}
-          Parameters__registry-repository: ${{ env.IMAGE_NAME }}
-        run: aspire do push --apphost src/Platform.AppHost/Platform.AppHost.csproj --non-interactive
-
-      - name: Generate SPDX SBOM
-        uses: anchore/sbom-action@v0
+          API_DIGEST: ${{ steps.api.outputs.digest }}
+          MIGRATIONS_DIGEST: ${{ steps.migrations.outputs.digest }}
+        run: |
+          mkdir -p digests
+          printf '%s' "$API_DIGEST" > digests/api-${{ matrix.arch }}
+          printf '%s' "$MIGRATIONS_DIGEST" > digests/migrations-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/')
         with:
-          image: api:latest
-          format: spdx-json
-          output-file: ewe-watch-api.spdx.json
+          name: digests-${{ matrix.arch }}
+          path: digests/
+          if-no-files-found: error
 
-      - name: Upload SBOM & Published Stack Artifacts
-        uses: actions/upload-artifact@v4
+  publish:
+    name: Publish multi-architecture release
+    needs: [checks, native-images]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: release-images
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          name: aspire-publish-and-sbom
-          path: |
-            artifacts/aspire-publish/
-            ewe-watch-api.spdx.json
+          pattern: digests-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote verified digests (no rebuild)
+        shell: bash
+        run: |
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          for service in api migrations; do
+            tags=(--tag "$repository/$service:$GITHUB_REF_NAME")
+            if [[ "$GITHUB_REF_NAME" != *-* ]]; then
+              tags+=(--tag "$repository/$service:latest")
+            fi
+            docker buildx imagetools create "${tags[@]}" \
+              "$repository/$service@$(cat "digests/$service-amd64")" \
+              "$repository/$service@$(cat "digests/$service-arm64")"
+            docker buildx imagetools inspect "$repository/$service:$GITHUB_REF_NAME"
+          done

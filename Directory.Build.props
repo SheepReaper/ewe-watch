@@ -13,4 +13,12 @@
     <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
+  <!-- Preserve deployment diagnostics even when CI builds managed binaries. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Platform.Api'">
+    <EnableRequestDelegateGenerator>true</EnableRequestDelegateGenerator>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Platform.Api' Or '$(MSBuildProjectName)' == 'Platform.Migrations'">
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+  </PropertyGroup>
 </Project>
