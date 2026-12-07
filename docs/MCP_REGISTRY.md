@@ -1,95 +1,89 @@
 # MCP Registry maintenance
 
-The root [server.json](../server.json) is the version-controlled publication manifest.
-It describes the hosted service, not a downloadable package. Never put credentials
-or internal infrastructure details in it.
+[server.template.json](../server.template.json) owns the descriptive metadata and
+connection information, not a release version. `aspire publish` produces
+`server.json` and `build-identity.json` in its output bundle. Never add credentials
+or internal infrastructure details to these files.
 
-## Current listing
+## One version source
 
-- Name: `io.github.SheepReaper/ewe-watch`
-- Initial published version: `1.0.0`
-- [Official registry entry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.SheepReaper%2Fewe-watch/versions/1.0.0)
-- [GitHub gallery onboarding request](https://github.com/github/github-mcp-server/discussions/4049)
+MinVer derives versions from Git history with the `v` prefix: a `v1.2.3` tag builds
+version `1.2.3`; untagged commits receive MinVer prerelease versions. No version
+strings need editing in C# or the template. All projects use the same centrally
+pinned MinVer package as a private build dependency.
 
-Official registry publication does not itself guarantee appearance in VS Code's
-default GitHub gallery. Initial onboarding is manually curated; after onboarding,
-new versions can sync from the official registry.
+[Directory.Build.targets](../Directory.Build.targets) stamps the computed version
+and full Git revision into standard assembly metadata. Both the MCP handshake and
+server card use that version. The card additionally exposes `revision`.
 
-## Post-deployment publishing with GitHub Actions (recommended)
+CI fetches full history for managed builds and bundle generation. The bundle's
+identity is passed explicitly to both native image builds as `MINVER_VERSION` and
+`BUILD_REVISION`; generated Dockerfiles also have build-derived defaults for local
+Aspire builds. Git-free builds cannot silently invent a revision. The same version
+and revision are used on both architectures. The SDK's informational version and
+assembly metadata remain available in the binaries; MinVer is not a runtime service.
 
-1. Update the manifest and all advertised MCP versions together, then merge and
-   push a matching release tag (`v1.0.1` for manifest version `1.0.1`, for example).
-2. Deploy that release and complete normal application checks.
-3. Open **Actions → Publish MCP metadata → Run workflow**. Select **main** as
-   the workflow branch and enter the deployed **release_tag**.
-4. Leave **dry_run** unchecked to publish, or check it to validate without any
-   registry authentication or publication. Read the step output and run summary.
+## Post-deployment publishing with GitHub Actions
 
-The [workflow](../.github/workflows/publish-mcp.yml) runs only from the default
-branch. The selected tag must belong to default-branch history and contain the
-manifest and MCP version declarations. It extracts those files from the exact tag
-commit but executes the publisher script from the workflow branch, not tagged code.
-**The original `v1.0.0` tag predates the manifest and is therefore not eligible for
-this workflow. Do not move that tag; use a subsequent release containing the manifest.**
+1. Edit descriptive metadata in the template only when necessary. Merge the release
+   code, then push its version tag. Do not move an existing release tag.
+2. Wait for the tag's **CI** workflow to succeed, then deploy its images and perform
+   normal application checks.
+3. Open **Actions → Publish MCP metadata → Run workflow**. Select **main** as the
+   workflow branch and enter the deployed **release_tag**.
+4. Leave **dry_run** unchecked to publish, or check it to validate without registry
+   authentication or publication. Read the step output and run summary.
 
-Before publication it verifies tag/source/manifest/deployed-card versions and the
-deployed endpoint and identity. An identical active registry version is a no-op;
-different metadata or an inactive existing version fails for manual review. Only
-an explicit registry 404 permits a new publication; network/server failures do not.
-Successful publication is verified against the complete metadata and active status.
-Rerunning after success is safe. Per-tag FIFO concurrency serializes duplicate runs.
+The [workflow](../.github/workflows/publish-mcp.yml) runs publisher code only from
+the default branch. It resolves the tag to an ancestor commit, locates a successful
+CI **tag-push** run for that exact commit/tag, and downloads its `deployment-bundle`
+using the authenticated artifact action. It does not rebuild or execute tagged
+code. The artifact must still exist (CI retention is 14 days); retain the original
+bundle for later local publication if needed. A branch CI run is not substituted
+for a tagged release run, since it may have a different MinVer prerelease version.
 
-Authentication uses GitHub OIDC only when a missing version actually needs publishing.
-No PAT, device authorization, or stored registry credential is needed in Actions.
-The publisher binary is version-pinned and Sigstore-verified before use. See the
-[official automation guide](https://modelcontextprotocol.io/registry/github-actions).
+The publisher verifies tag/manifest/build versions, binds the bundle revision to
+the selected Git commit, and checks the live server card's version, revision,
+endpoint, transport, and identity. A matching version but wrong commit fails before
+authentication. This checks the build-advertised revision, not container-digest
+attestation. Registry lookup outages, null responses, metadata conflicts, and
+inactive existing entries fail closed. An identical active version is a no-op.
+Only an explicit 404 permits publishing, followed by full metadata/status verification.
+
+OIDC authentication happens only for a missing version that needs publication.
+No PAT or device authorization is required in Actions. The CLI is version-pinned
+and Sigstore-verified. Per-tag FIFO concurrency serializes duplicate runs.
+See the [official automation guide](https://modelcontextprotocol.io/registry/github-actions).
 
 ## Local fallback (PowerShell 7.4+)
 
-1. For a new MCP release, choose a unique semantic version and update the manifest
-   plus the MCP `ServerInfo` in [Program.cs](../src/Platform.Api/Program.cs) and both
-   server-card versions in [DiscoveryEndpoints.cs](../src/Platform.Api/Endpoints/DiscoveryEndpoints.cs).
-   Keep endpoint, website, description, and transport accurate. No new publication
-   is necessary for an ordinary deployment with unchanged listing metadata.
-2. Build, test, and deploy normally. The release command checks the deployed card,
-   so do not publish an undeployed version. This check is not a deployment health
-   test or authenticated MCP smoke test; perform those separately.
-3. Install the official `mcp-publisher` CLI following the
-   [publishing guide](https://modelcontextprotocol.io/registry/quickstart).
-   Authenticate as SheepReaper using `mcp-publisher login github` when needed.
-   Complete the displayed device flow; do not commit publisher tokens.
-4. From the repository root, validate without publishing:
+Use the exact deployed release checkout and its generated or retained bundle:
 
-   ```powershell
-   ./scripts/Publish-McpRegistry.ps1
-   ```
+```powershell
+aspire publish -o artifacts/aspire-publish
+./scripts/Publish-McpRegistry.ps1
+# When publication is needed, authenticate locally once:
+mcp-publisher login github
+./scripts/Publish-McpRegistry.ps1 -Publish
+```
 
-5. Explicitly publish and verify:
+`-ReleaseDirectory` accepts another bundle directory. `-ReleaseTag` and
+`-ExpectedRevision` can explicitly bind local publication to the intended release.
+`-PublisherPath` selects a CLI not on PATH. Use the official registry for the CLI
+login; GitHub OIDC mode explicitly chooses that registry. No source-code regexes
+or manual version edits are used.
 
-   ```powershell
-   ./scripts/Publish-McpRegistry.ps1 -Publish
-   ```
+## Existing listing and automation boundary
 
-   Both commands accept `-PublisherPath 'C:/tools/mcp-publisher.exe'` when the CLI
-   is not on PATH. Publication uses the registry saved by the CLI login; use the
-   official registry for production. The script verifies the result there.
+- Registry name: `io.github.SheepReaper/ewe-watch`
+- [Initial 1.0.0 entry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.SheepReaper%2Fewe-watch/versions/1.0.0)
+- [GitHub gallery onboarding request](https://github.com/github/github-mcp-server/discussions/4049)
 
-Version `1.0.0` is already published; an identical active entry is skipped even
-with `-Publish`, without attempting authentication or another publication.
-Published versions are immutable in the documented publishing flow; publish a new
-unique version for changed metadata. Avoid a prerelease lower than an existing
-stable version if the update needs to become latest. After an ambiguous failure,
-query the registry before retrying. See the [versioning rules](https://modelcontextprotocol.io/registry/versioning).
+Old releases without MinVer build identity and a successful tagged CI bundle are
+not eligible for the new workflow. Do not retag them. Published versions remain
+immutable; descriptive changes require a new version. Initial GitHub gallery
+onboarding is separate; subsequent versions can sync after acceptance.
 
-There is no scheduled renewal. Keep the service and metadata accurate, preserve
-access to the publishing GitHub account, and use `mcp-publisher status` to mark
-discontinued versions deprecated or deleted. Monitor the onboarding request until
-GitHub confirms inclusion; do not file duplicate requests for subsequent releases.
-
-## Automation boundary
-
-Metadata publication is an explicit post-deployment step, separate from tagged
-image builds. This workflow has no push, schedule, deployment, or webhook trigger.
-Image publication alone does not prove the matching service is deployed. When
-deployment is automated, it can invoke this same validation/publishing process
-after verifying the deployed release; no separate webhook receiver is needed now.
+There is no periodic renewal. Use `mcp-publisher status` for deliberate lifecycle
+changes. Metadata publication remains an explicit post-deployment step, not a push,
+schedule, or webhook trigger. Image publication alone does not prove deployment.

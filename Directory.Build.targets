@@ -1,0 +1,12 @@
+<Project>
+  <Target Name="StampBuildIdentity" BeforeTargets="GetAssemblyAttributes" Condition="'$(DesignTimeBuild)' != 'true'"
+          DependsOnTargets="MinVer;InitializeSourceControlInformation">
+    <Error Condition="'$(MinVerVersion)' == ''" Text="MinVer did not produce a build version." />
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(SourceRevisionId)', '^[0-9a-f]{40}([0-9a-f]{24})?$'))"
+           Text="A full Git SourceRevisionId is required. Git-free builds must pass it explicitly." />
+    <ItemGroup>
+      <AssemblyMetadata Include="BuildVersion" Value="$(MinVerVersion)" />
+      <AssemblyMetadata Include="SourceRevisionId" Value="$(SourceRevisionId)" />
+    </ItemGroup>
+  </Target>
+</Project>

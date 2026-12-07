@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using EweWatch;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Docker.Resources.ComposeNodes;
 using Aspire.Hosting.Docker.Resources.ServiceNodes;
@@ -426,6 +427,19 @@ if (builder.ExecutionContext.IsPublishMode)
             var stackName = GetRequiredParam(stackNameParam);
             var publicHostname = GetRequiredParam(publicHostnameParam);
 
+            var metadata = JsonNode.Parse(await File.ReadAllTextAsync(
+                Path.Combine(repoRoot, "server.template.json"), stepCtx.CancellationToken))!.AsObject();
+            metadata["$schema"] = "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json";
+            metadata["version"] = BuildIdentity.Version;
+            await File.WriteAllTextAsync(Path.Combine(outputPath, "server.json"),
+                metadata.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), stepCtx.CancellationToken);
+            await File.WriteAllTextAsync(Path.Combine(outputPath, "build-identity.json"),
+                JsonSerializer.Serialize(new Dictionary<string, string>
+                {
+                    ["version"] = BuildIdentity.Version,
+                    ["revision"] = BuildIdentity.Revision
+                }), stepCtx.CancellationToken);
+
             var composeYamlSrc = Path.Combine(outputPath, "docker-compose.yaml");
             var composeYmlDst = Path.Combine(outputPath, "compose.yml");
             if (File.Exists(composeYamlSrc))
@@ -608,7 +622,7 @@ static string BuildNativeAotDockerfile(
         FROM {buildImage} AS build
         WORKDIR /src
 
-        COPY global.json Directory.Build.props Directory.Packages.props EweWatch.slnx ./
+        COPY global.json Directory.Build.props Directory.Build.targets Directory.Packages.props EweWatch.slnx ./
         COPY src/Platform.Contracts/Platform.Contracts.csproj src/Platform.Contracts/
         COPY src/Platform.Core/Platform.Core.csproj src/Platform.Core/
         COPY src/Platform.Postgres/Platform.Postgres.csproj src/Platform.Postgres/
@@ -620,7 +634,10 @@ static string BuildNativeAotDockerfile(
 
         COPY src/ src/
 
-        RUN dotnet publish {projectPath} -c Release --no-restore -o /app/publish
+        ARG MINVER_VERSION={BuildIdentity.Version}
+        ARG BUILD_REVISION={BuildIdentity.Revision}
+        RUN dotnet publish {projectPath} -c Release --no-restore -o /app/publish \
+            -p:MinVerVersionOverride=$MINVER_VERSION -p:SourceRevisionId=$BUILD_REVISION
 
         FROM {runtimeImage} AS runtime
         USER $APP_UID

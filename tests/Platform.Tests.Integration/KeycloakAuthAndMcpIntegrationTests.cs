@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -141,7 +142,11 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         var serverCard = await serverCardResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.McpServerCard);
         Assert.NotNull(serverCard);
         Assert.Equal("ewe-watch", serverCard!.ServerInfo.Name);
-        Assert.Equal("1.0.0", serverCard.ServerInfo.Version);
+        var buildMetadata = typeof(KeycloakAuthAndMcpIntegrationTests).Assembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>().ToDictionary(a => a.Key, a => a.Value);
+        Assert.Equal(buildMetadata["BuildVersion"], serverCard.ServerInfo.Version);
+        Assert.Equal(serverCard.ServerInfo.Version, serverCard.Version);
+        Assert.Equal(buildMetadata["SourceRevisionId"], serverCard.Revision);
         Assert.Equal("ewe-watch", serverCard.Name);
         Assert.EndsWith("/mcp", serverCard.Transport.Endpoint, StringComparison.Ordinal);
         Assert.NotNull(serverCard.Capabilities.Tools);
@@ -582,6 +587,14 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         var initBody = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"mcp-test","version":"1.0"}}}""";
         var initResp = await SendMcpAsync(apiClient, token, null, initBody);
         Assert.Equal(HttpStatusCode.OK, initResp.StatusCode);
+        var initText = await initResp.Content.ReadAsStringAsync();
+        var initJson = initResp.Content.Headers.ContentType?.MediaType == "text/event-stream"
+            ? initText.Split('\n').Single(line => line.StartsWith("data:", StringComparison.Ordinal))[5..].Trim()
+            : initText;
+        using var initDoc = JsonDocument.Parse(initJson);
+        var expectedVersion = typeof(KeycloakAuthAndMcpIntegrationTests).Assembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>().Single(a => a.Key == "BuildVersion").Value;
+        Assert.Equal(expectedVersion, initDoc.RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString());
         initResp.Headers.TryGetValues("mcp-session-id", out var sessValues);
         var sessionId = sessValues?.FirstOrDefault();
 

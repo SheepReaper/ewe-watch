@@ -105,6 +105,7 @@ public sealed record McpServerCard(
     McpServerCardInfo ServerInfo,
     string Name,
     string Version,
+    string Revision,
     string Title,
     string Description,
     string ProtocolVersion,

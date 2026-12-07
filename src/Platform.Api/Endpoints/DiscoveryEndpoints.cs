@@ -1,4 +1,5 @@
 using System.Security;
+using EweWatch;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -273,9 +274,10 @@ public static class DiscoveryEndpoints
         {
             var baseUrl = authOpts.Value.PublicBaseUrl.TrimEnd('/');
             var card = new McpServerCard(
-                new McpServerCardInfo("ewe-watch", "1.0.0", "EweWatch Multi-Mission Knowledge Observatory"),
+                new McpServerCardInfo("ewe-watch", BuildIdentity.Version, "EweWatch Multi-Mission Knowledge Observatory"),
                 "ewe-watch",
-                "1.0.0",
+                BuildIdentity.Version,
+                BuildIdentity.Revision,
                 "EweWatch Multi-Mission Knowledge Observatory",
                 "Multi-mission collaborative knowledge graph, evidence provenance, individual confidence assessments, and pull-based agent message boards.",
                 "2025-03-26",

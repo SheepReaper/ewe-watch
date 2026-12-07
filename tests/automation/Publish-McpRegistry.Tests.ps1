@@ -10,6 +10,7 @@ function Invoke-RestMethod {
     if ($Uri.EndsWith('/server-card.json')) {
         return @{
             name = 'ewe-watch'; version = $global:McpRegistryTestState.DeployedVersion
+            revision = $global:McpRegistryTestState.DeployedRevision
             serverInfo = @{ name = 'ewe-watch'; version = $global:McpRegistryTestState.DeployedVersion }
             transport = @{ type = 'streamable-http'; endpoint = $global:McpRegistryTestState.Manifest.remotes[0].url }
         }
@@ -40,24 +41,25 @@ function Test-Publisher {
 function Test-Case {
     param([string] $Name, [scriptblock] $Arrange, [string] $ExpectedError, [bool] $Publish = $true)
     $global:McpRegistryTestState.Calls = [Collections.Generic.List[string]]::new()
-    $global:McpRegistryTestState.Manifest = Get-Content (Join-Path $root 'server.json') -Raw | ConvertFrom-Json
+    $global:McpRegistryTestState.Manifest = Get-Content (Join-Path $root 'server.template.json') -Raw | ConvertFrom-Json
+    $global:McpRegistryTestState.Manifest | Add-Member version '1.2.3'
+    $global:McpRegistryTestState.Manifest | Add-Member '$schema' 'https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json'
     $global:McpRegistryTestState.DeployedVersion = $global:McpRegistryTestState.Manifest.version
+    $global:McpRegistryTestState.DeployedRevision = 'a' * 40
     $global:McpRegistryTestState.RegistryStatus = 200
     $global:McpRegistryTestState.NullLookup = $false
     $global:McpRegistryTestState.Lifecycle = 'active'
     $global:McpRegistryTestState.Conflict = $global:McpRegistryTestState.BadVerification = $global:McpRegistryTestState.BadValidation = $global:McpRegistryTestState.BadPublish = $global:McpRegistryTestState.BadLogin = $global:McpRegistryTestState.Published = $false
     $global:McpRegistryTestState.Tag = "v$($global:McpRegistryTestState.Manifest.version)"
     $global:McpRegistryTestState.ExpectedCommands = @('validate')
-    foreach ($path in @('server.json', 'src/Platform.Api/Program.cs', 'src/Platform.Api/Endpoints/DiscoveryEndpoints.cs')) {
-        $destination = Join-Path $fixture $path
-        [IO.Directory]::CreateDirectory((Split-Path $destination -Parent)) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $root $path) -Destination $destination -Force
-    }
+    $global:McpRegistryTestState.Manifest | ConvertTo-Json -Depth 20 | Set-Content (Join-Path $fixture 'server.json') -Encoding utf8
+    @{ version = $global:McpRegistryTestState.Manifest.version; revision = $global:McpRegistryTestState.DeployedRevision } |
+        ConvertTo-Json | Set-Content (Join-Path $fixture 'build-identity.json') -Encoding utf8
     & $Arrange
     $failure = $null
     try {
         & (Join-Path $root 'scripts/Publish-McpRegistry.ps1') -ReleaseDirectory $fixture -ReleaseTag $global:McpRegistryTestState.Tag `
-            -PublisherPath Test-Publisher -Publish:$Publish -GitHubOidc | Out-Null
+            -ExpectedRevision ('a' * 40) -PublisherPath Test-Publisher -Publish:$Publish -GitHubOidc | Out-Null
     }
     catch { $failure = $_.Exception.Message }
     $commands = @($global:McpRegistryTestState.Calls | ForEach-Object { ($_ -split ' ')[0] })
@@ -81,11 +83,21 @@ try {
     Test-Case 'Successful null lookup cannot authenticate or publish' { $global:McpRegistryTestState.NullLookup = $true } 'empty registry response'
     Test-Case 'Undeployed version cannot publish' { $global:McpRegistryTestState.DeployedVersion = '0.0.0' } 'Deploy the matching'
     Test-Case 'Tag must match manifest' { $global:McpRegistryTestState.Tag = 'v999.0.0'; $global:McpRegistryTestState.ExpectedCommands = @() } 'does not match'
-    Test-Case 'Source version must match manifest' {
-        $p = Join-Path $fixture 'src/Platform.Api/Program.cs'
-        (Get-Content $p -Raw).Replace("Version = `"$($global:McpRegistryTestState.Manifest.version)`"", 'Version = "999.0.0"') | Set-Content $p -Encoding utf8
+    Test-Case 'Build version must match manifest' {
+        $p = Join-Path $fixture 'build-identity.json'
+        $identity = Get-Content $p -Raw | ConvertFrom-Json
+        $identity.version = '999.0.0'
+        $identity | ConvertTo-Json | Set-Content $p -Encoding utf8
         $global:McpRegistryTestState.ExpectedCommands = @()
-    } 'Source version'
+    } 'Build version'
+    Test-Case 'Wrong deployed revision cannot publish' { $global:McpRegistryTestState.DeployedRevision = 'b' * 40 } 'revision'
+    Test-Case 'Build revision must match selected release' {
+        $p = Join-Path $fixture 'build-identity.json'
+        $identity = Get-Content $p -Raw | ConvertFrom-Json
+        $identity.revision = 'b' * 40
+        $identity | ConvertTo-Json | Set-Content $p -Encoding utf8
+        $global:McpRegistryTestState.ExpectedCommands = @()
+    } 'Build revision'
     Test-Case 'Publisher validation failure stops before network calls' { $global:McpRegistryTestState.BadValidation = $true } 'validation failed'
     Test-Case 'Publish failure is not retried' {
         $global:McpRegistryTestState.RegistryStatus = 404; $global:McpRegistryTestState.BadPublish = $true; $global:McpRegistryTestState.ExpectedCommands = @('validate', 'login', 'publish')

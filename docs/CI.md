@@ -57,6 +57,11 @@ with real tag-push releases.
   with native .NET AOT SDK containers; no QEMU emulation or host clang installation.
 - Both Dockerfiles come from `aspire publish`, preserving the AppHost as the source
   of truth. The CLI is pinned to the version in `aspire.config.json`.
+- MinVer 8.0.0 computes versions from full Git history with `v`-prefixed tags. The
+  bundle records the computed version and full revision; both native builds receive
+  these values explicitly, without copying Git history into Docker. Generated
+  manifests and runtime MCP metadata share that build identity. Tagged native
+  startup checks assert both version and revision before promotion.
 - BuildKit registry caches are scoped per service and architecture and reusable
   across release tags. Manual runs read those caches and export only GitHub Actions
   caches. A first run may report missing cache sources; it still builds normally.
@@ -67,8 +72,11 @@ After merging and deploying/testing as appropriate, push a new version tag on th
 intended release commit. Images go to `ghcr.io/<lowercase-owner>/<repo>/{api,migrations}`.
 Each image receives the exact Git tag (including `v`). Stable tags also update
 `latest`; prerelease tags do not. The uploaded `deployment-bundle` references the
-version-tagged images on tag runs and includes the generated Dockerfiles and Swarm
-configuration. It contains secret *instructions*, not populated credential files.
+version-tagged images on tag runs and includes the generated Dockerfiles, Swarm
+configuration, registry `server.json`, and `build-identity.json`. It contains secret
+*instructions*, not populated credential files. The metadata workflow consumes the
+successful tag run's exact bundle; preserve it if metadata publication may be delayed
+beyond the 14-day artifact retention period.
 
 Temporary `build-<run>-<attempt>-<arch>` image tags and `buildcache-<arch>` cache tags
 are implementation artifacts, not deployment targets. Package cleanup policies

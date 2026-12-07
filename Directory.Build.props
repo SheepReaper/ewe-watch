@@ -7,7 +7,14 @@
     <AnalysisLevel>latest</AnalysisLevel>
     <LangVersion>latest</LangVersion>
     <Deterministic>true</Deterministic>
+    <MinVerTagPrefix>v</MinVerTagPrefix>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="MinVer" PrivateAssets="All" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Platform.Api' Or '$(MSBuildProjectName)' == 'Platform.AppHost'">
+    <Compile Include="$(MSBuildThisFileDirectory)src/BuildIdentity.cs" Link="BuildIdentity.cs" />
+  </ItemGroup>
   <PropertyGroup Condition="$(MSBuildProjectName.Contains('.Tests.'))">
     <OutputType>Exe</OutputType>
     <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>

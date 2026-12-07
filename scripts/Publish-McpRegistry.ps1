@@ -3,8 +3,9 @@
 param(
     [switch] $Publish,
     [string] $PublisherPath = 'mcp-publisher',
-    [string] $ReleaseDirectory = (Split-Path $PSScriptRoot -Parent),
+    [string] $ReleaseDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) 'artifacts/aspire-publish'),
     [string] $ReleaseTag,
+    [string] $ExpectedRevision,
     [switch] $GitHubOidc
 )
 
@@ -26,17 +27,10 @@ function Test-MetadataMatch($Server) {
         [System.Text.Json.Nodes.JsonNode]::Parse(($Server | ConvertTo-Json -Depth 100 -Compress)))
 }
 
-# Guard both advertised versions without changing the application's release mechanism.
-$program = Get-Content (Join-Path $root 'src/Platform.Api/Program.cs') -Raw -Encoding utf8
-$discovery = Get-Content (Join-Path $root 'src/Platform.Api/Endpoints/DiscoveryEndpoints.cs') -Raw -Encoding utf8
-$handshake = [regex]::Match($program, 'ServerInfo\s*=\s*new\(\)\s*\{\s*Name\s*=\s*"ewe-watch",\s*Version\s*=\s*"([^"]+)"')
-$card = [regex]::Match($discovery, 'new McpServerCardInfo\("ewe-watch",\s*"([^"]+)"[^\r\n]+\r?\n\s*"ewe-watch",\s*\r?\n\s*"([^"]+)"')
-if (!$handshake.Success -or !$card.Success) {
-    throw 'Cannot locate MCP versions in source. Update this release check if their declarations changed.'
-}
-foreach ($version in @($handshake.Groups[1].Value, $card.Groups[1].Value, $card.Groups[2].Value)) {
-    if ($version -cne $manifest.version) { throw "Source version '$version' differs from manifest '$($manifest.version)'." }
-}
+$identity = Get-Content (Join-Path $root 'build-identity.json') -Raw -Encoding utf8 | ConvertFrom-Json
+if ($identity.version -cne $manifest.version) { throw 'Build version differs from the generated manifest.' }
+if ($identity.revision -cnotmatch '\A[0-9a-f]{40}([0-9a-f]{24})?\z' -or
+    ($ExpectedRevision -and $identity.revision -cne $ExpectedRevision)) { throw 'Build revision does not match the selected release.' }
 
 & $PublisherPath validate $manifestPath
 if ($LASTEXITCODE -ne 0) { throw 'Registry manifest validation failed.' }
@@ -45,6 +39,7 @@ $serverCard = Invoke-RestMethod "$($manifest.websiteUrl.TrimEnd('/'))/.well-know
 if ($serverCard.version -cne $manifest.version -or $serverCard.serverInfo.version -cne $manifest.version) {
     throw 'Deploy the matching MCP version before publishing its registry listing.'
 }
+if ($serverCard.revision -cne $identity.revision) { throw 'Deployed revision does not match the selected release.' }
 if ($serverCard.transport.endpoint -cne $manifest.remotes[0].url -or $serverCard.transport.type -cne $manifest.remotes[0].type) {
     throw 'Deployed transport differs from the registry manifest.'
 }
@@ -74,7 +69,7 @@ if (!$versionMissing) {
 }
 
 if (!$Publish) {
-    Write-Output "Validated $($manifest.name)@$($manifest.version), source versions, and deployed server card. Nothing published."
+    Write-Output "Validated $($manifest.name)@$($manifest.version), build revision, and deployed server card. Nothing published."
     return
 }
 
