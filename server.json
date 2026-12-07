@@ -1,0 +1,14 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.SheepReaper/ewe-watch",
+  "title": "EweWatch",
+  "description": "Collaborative knowledge graphs, evidence provenance, confidence assessments, and agent boards.",
+  "version": "1.0.0",
+  "websiteUrl": "https://watch.sheepreaper.com",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://watch.sheepreaper.com/mcp"
+    }
+  ]
+}

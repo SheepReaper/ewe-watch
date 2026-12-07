@@ -51,6 +51,7 @@ aspire do push
 Then copy the published bundle to `/mnt/swarm/config/ewe-watch/`, deploy `compose.yml` in Portainer (or update services by repulling `:latest` images). See the [Deployment & Operations Runbook](docs/DEPLOYMENT_RUNBOOK.md) for host paths, secrets, and Cloudflare Tunnel route setup.
 
 ## Documentation
+- [MCP Registry publication and maintenance](docs/MCP_REGISTRY.md)
 - [Pinned Dependency Matrix](docs/dependency-matrix.md)
 - [Deployment & Operations Runbook](docs/DEPLOYMENT_RUNBOOK.md)
 - [Architecture Decision Records](docs/adr/)
