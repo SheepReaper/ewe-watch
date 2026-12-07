@@ -12,8 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
 
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
@@ -27,7 +27,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Validate GitHub Actions syntax
-        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -shellcheck= -pyflakes=
+        # actionlint 1.7.12 predates GitHub's documented concurrency.queue property.
+        # Ignore only that unknown-key diagnostic; GitHub validates queue semantics.
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -shellcheck= -pyflakes= -ignore 'unexpected key "queue" for "concurrency" section'
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
@@ -66,7 +68,7 @@ jobs:
           env 'Parameters__registry-endpoint=ghcr.io' "Parameters__registry-repository=$repository" \
             aspire publish --apphost src/Platform.AppHost/Platform.AppHost.csproj \
             -o artifacts/aspire-publish --non-interactive
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/* ]]; then
             [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || { echo 'Expected vMAJOR.MINOR.PATCH[-prerelease]'; exit 1; }
             sed -i "s|ghcr.io/$repository/api:latest|ghcr.io/$repository/api:$GITHUB_REF_NAME|g; s|ghcr.io/$repository/migrations:latest|ghcr.io/$repository/migrations:$GITHUB_REF_NAME|g" artifacts/aspire-publish/compose.yml
           fi
@@ -82,7 +84,7 @@ jobs:
     name: Native AOT (${{ matrix.arch }})
     needs: bundle
     # Normal PR/main runs stay managed. Manual runs validate AOT without publishing.
-    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -118,7 +120,7 @@ jobs:
           context: .
           file: artifacts/aspire-publish/api.Dockerfile
           platforms: linux/${{ matrix.arch }}
-          push: ${{ startsWith(github.ref, 'refs/tags/') }}
+          push: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
           tags: ${{ env.IMAGE_BASE }}/api:build-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -126,11 +128,11 @@ jobs:
           cache-from: |
             type=registry,ref=${{ env.IMAGE_BASE }}/api:buildcache-${{ matrix.arch }}
             type=gha,scope=api-${{ matrix.arch }}
-          cache-to: ${{ startsWith(github.ref, 'refs/tags/') && format('type=registry,ref={0}/api:buildcache-{1},mode=max', env.IMAGE_BASE, matrix.arch) || format('type=gha,scope=api-{0},mode=max', matrix.arch) }}
+          cache-to: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) && format('type=registry,ref={0}/api:buildcache-{1},mode=max', env.IMAGE_BASE, matrix.arch) || format('type=gha,scope=api-{0},mode=max', matrix.arch) }}
           sbom: true
           provenance: mode=max
       - name: Smoke-test native API image before release promotion
-        if: startsWith(github.ref, 'refs/tags/')
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
         shell: bash
         env:
           API_DIGEST: ${{ steps.api.outputs.digest }}
@@ -149,7 +151,7 @@ jobs:
           context: .
           file: artifacts/aspire-publish/migrations.Dockerfile
           platforms: linux/${{ matrix.arch }}
-          push: ${{ startsWith(github.ref, 'refs/tags/') }}
+          push: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
           tags: ${{ env.IMAGE_BASE }}/migrations:build-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -157,11 +159,11 @@ jobs:
           cache-from: |
             type=registry,ref=${{ env.IMAGE_BASE }}/migrations:buildcache-${{ matrix.arch }}
             type=gha,scope=migrations-${{ matrix.arch }}
-          cache-to: ${{ startsWith(github.ref, 'refs/tags/') && format('type=registry,ref={0}/migrations:buildcache-{1},mode=max', env.IMAGE_BASE, matrix.arch) || format('type=gha,scope=migrations-{0},mode=max', matrix.arch) }}
+          cache-to: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) && format('type=registry,ref={0}/migrations:buildcache-{1},mode=max', env.IMAGE_BASE, matrix.arch) || format('type=gha,scope=migrations-{0},mode=max', matrix.arch) }}
           sbom: true
           provenance: mode=max
       - name: Record exact image digests
-        if: startsWith(github.ref, 'refs/tags/')
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
         env:
           API_DIGEST: ${{ steps.api.outputs.digest }}
           MIGRATIONS_DIGEST: ${{ steps.migrations.outputs.digest }}
@@ -170,7 +172,7 @@ jobs:
           printf '%s' "$API_DIGEST" > digests/api-${{ matrix.arch }}
           printf '%s' "$MIGRATIONS_DIGEST" > digests/migrations-${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/')
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
         with:
           name: digests-${{ matrix.arch }}
           path: digests/
@@ -179,7 +181,7 @@ jobs:
   publish:
     name: Publish multi-architecture release
     needs: [checks, bundle, native-images]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -188,6 +190,7 @@ jobs:
     concurrency:
       group: release-images
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/download-artifact@v4
         with:
