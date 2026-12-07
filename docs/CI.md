@@ -37,7 +37,9 @@ container compilation. It does not deploy to production or publish MCP metadata.
 ## Performance choices
 
 - Non-AOT checks avoid the native compiler and image builds on the common path.
-- NuGet packages are cached by OS, architecture, SDK, and project/package inputs.
+- NuGet is restored directly rather than archiving the whole package directory.
+  The initial hosted measurement took 36 seconds for restore/build but two minutes
+  to upload a roughly 1 GB package cache. Keep caching only where it saves time.
 - Release builds use `ubuntu-24.04` (x64) and `ubuntu-24.04-arm` (ARM64) in parallel,
   with native .NET AOT SDK containers; no QEMU emulation or host clang installation.
 - Both Dockerfiles come from `aspire publish`, preserving the AppHost as the source
