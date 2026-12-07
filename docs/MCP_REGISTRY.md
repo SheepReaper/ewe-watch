@@ -15,7 +15,36 @@ Official registry publication does not itself guarantee appearance in VS Code's
 default GitHub gallery. Initial onboarding is manually curated; after onboarding,
 new versions can sync from the official registry.
 
-## Release procedure (PowerShell 7)
+## Post-deployment publishing with GitHub Actions (recommended)
+
+1. Update the manifest and all advertised MCP versions together, then merge and
+   push a matching release tag (`v1.0.1` for manifest version `1.0.1`, for example).
+2. Deploy that release and complete normal application checks.
+3. Open **Actions → Publish MCP metadata → Run workflow**. Select **main** as
+   the workflow branch and enter the deployed **release_tag**.
+4. Leave **dry_run** unchecked to publish, or check it to validate without any
+   registry authentication or publication. Read the step output and run summary.
+
+The [workflow](../.github/workflows/publish-mcp.yml) runs only from the default
+branch. The selected tag must belong to default-branch history and contain the
+manifest and MCP version declarations. It extracts those files from the exact tag
+commit but executes the publisher script from the workflow branch, not tagged code.
+**The original `v1.0.0` tag predates the manifest and is therefore not eligible for
+this workflow. Do not move that tag; use a subsequent release containing the manifest.**
+
+Before publication it verifies tag/source/manifest/deployed-card versions and the
+deployed endpoint and identity. An identical active registry version is a no-op;
+different metadata or an inactive existing version fails for manual review. Only
+an explicit registry 404 permits a new publication; network/server failures do not.
+Successful publication is verified against the complete metadata and active status.
+Rerunning after success is safe. Per-tag FIFO concurrency serializes duplicate runs.
+
+Authentication uses GitHub OIDC only when a missing version actually needs publishing.
+No PAT, device authorization, or stored registry credential is needed in Actions.
+The publisher binary is version-pinned and Sigstore-verified before use. See the
+[official automation guide](https://modelcontextprotocol.io/registry/github-actions).
+
+## Local fallback (PowerShell 7.4+)
 
 1. For a new MCP release, choose a unique semantic version and update the manifest
    plus the MCP `ServerInfo` in [Program.cs](../src/Platform.Api/Program.cs) and both
@@ -45,7 +74,8 @@ new versions can sync from the official registry.
    is not on PATH. Publication uses the registry saved by the CLI login; use the
    official registry for production. The script verifies the result there.
 
-Version `1.0.0` is already published: validate it, but do not republish it.
+Version `1.0.0` is already published; an identical active entry is skipped even
+with `-Publish`, without attempting authentication or another publication.
 Published versions are immutable in the documented publishing flow; publish a new
 unique version for changed metadata. Avoid a prerelease lower than an existing
 stable version if the update needs to become latest. After an ambiguous failure,
@@ -58,8 +88,8 @@ GitHub confirms inclusion; do not file duplicate requests for subsequent release
 
 ## Automation boundary
 
-The script is an explicit post-deployment release step. It does not change the
-existing CI/deployment pipeline, publish on every push, or copy local credentials
-into CI. If publishing later moves to GitHub Actions, use the official
-registry's GitHub OIDC authentication with a
-verified publishing namespace instead of storing a personal token.
+Metadata publication is an explicit post-deployment step, separate from tagged
+image builds. This workflow has no push, schedule, deployment, or webhook trigger.
+Image publication alone does not prove the matching service is deployed. When
+deployment is automated, it can invoke this same validation/publishing process
+after verifying the deployed release; no separate webhook receiver is needed now.

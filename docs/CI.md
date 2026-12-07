@@ -1,7 +1,10 @@
 # CI and tagged image releases
 
-[The workflow](../.github/workflows/ci.yml) separates managed checks from native
+[The CI workflow](../.github/workflows/ci.yml) separates managed checks from native
 container compilation. It does not deploy to production or publish MCP metadata.
+Use the separate, manually triggered [post-deployment metadata workflow](./MCP_REGISTRY.md)
+for MCP Registry publication. CI also runs its command-boundary safety tests
+without contacting the registry or requesting credentials.
 
 | Event | Managed build and all tests | Compose validation | Native AOT images | Registry writes |
 | --- | --- | --- | --- | --- |

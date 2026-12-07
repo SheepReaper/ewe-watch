@@ -1,0 +1,79 @@
+name: Publish MCP metadata
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Deployed release tag containing server.json (for example v1.0.1)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Validate only; never authenticate or publish'
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    # Execute the publisher from the trusted default branch, never from the input tag.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: mcp-metadata-${{ inputs.release_tag }}
+      cancel-in-progress: false
+      queue: max
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      MCP_PUBLISHER_VERSION: v1.8.23
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve exact release and extract metadata inputs
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || { echo 'Expected vMAJOR.MINOR.PATCH[-prerelease]'; exit 1; }
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          sha=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          git merge-base --is-ancestor "$sha" "refs/remotes/origin/$DEFAULT_BRANCH" || { echo 'Release tag must belong to default-branch history'; exit 1; }
+          mkdir -p "$RUNNER_TEMP/mcp-release"
+          git archive "$sha" server.json src/Platform.Api/Program.cs src/Platform.Api/Endpoints/DiscoveryEndpoints.cs \
+            | tar -x -C "$RUNNER_TEMP/mcp-release"
+          echo "Release inputs: $RELEASE_TAG ($sha)"
+      - name: Install signature verifier
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Download and verify pinned MCP publisher
+        shell: bash
+        run: |
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          curl --fail --location --silent --show-error --retry 3 "$base/$archive" -o "$RUNNER_TEMP/$archive"
+          curl --fail --location --silent --show-error --retry 3 "$base/$archive.sigstore.json" -o "$RUNNER_TEMP/$archive.sigstore.json"
+          cosign verify-blob --bundle "$RUNNER_TEMP/$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$RUNNER_TEMP/$archive"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" mcp-publisher
+      - name: Validate deployed release and publish missing metadata
+        shell: pwsh
+        run: |
+          $options = @{
+            ReleaseDirectory = Join-Path $env:RUNNER_TEMP 'mcp-release'
+            ReleaseTag = $env:RELEASE_TAG
+            PublisherPath = Join-Path $env:RUNNER_TEMP 'mcp-publisher'
+          }
+          if ($env:DRY_RUN -ne 'true') {
+            $options.Publish = $true
+            $options.GitHubOidc = $true
+          }
+          ./scripts/Publish-McpRegistry.ps1 @options
+          "MCP metadata checks completed for $env:RELEASE_TAG (dry run: $env:DRY_RUN). See step output for publication/skip result." >> $env:GITHUB_STEP_SUMMARY

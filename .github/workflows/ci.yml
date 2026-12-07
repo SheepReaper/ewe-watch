@@ -30,6 +30,9 @@ jobs:
         # actionlint 1.7.12 predates GitHub's documented concurrency.queue property.
         # Ignore only that unknown-key diagnostic; GitHub validates queue semantics.
         run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -shellcheck= -pyflakes= -ignore 'unexpected key "queue" for "concurrency" section'
+      - name: Verify MCP publication safety gates
+        shell: pwsh
+        run: ./tests/automation/Publish-McpRegistry.Tests.ps1
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
