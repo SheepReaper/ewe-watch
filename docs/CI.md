@@ -12,15 +12,19 @@ container compilation. It does not deploy to production or publish MCP metadata.
 ## Check safety
 
 - Unit, PostgreSQL/Keycloak integration, and agent scenario tests all remain.
-- Warnings remain errors. Managed builds retain AOT and trimming diagnostics on
-  shipped projects. The API explicitly enables the request delegate generator so
-  managed tests exercise the generated endpoint path used in AOT builds.
+- Warnings remain errors. `dotnet build` produces managed binaries; only
+  `dotnet publish` invokes native compilation. The projects retain `PublishAot=true`
+  so the SDK automatically configures AOT/trim diagnostics and generated request
+  delegates. CI does not override those framework defaults just to avoid a publish.
 - Native linker/container checks run on tags and manual dispatch, not on ordinary
   PR/main builds. Static analyzers cannot replace the linker: dispatch the workflow
   before merging changes to serialization, reflection, native dependencies, or
   container build recipes when earlier AOT validation is warranted.
 - Release publishing depends on all checks and both native architectures succeeding.
   Version/latest manifests are assembled from exact build digests without rebuilding.
+  Bundle generation and managed tests run in parallel; native builds can begin as
+  soon as the bundle is ready. Staging image/cache writes may precede test completion,
+  but release-version and latest tags cannot.
 - Tag builds also start the native API image on each architecture and check liveness
   and the MCP server card. This startup smoke test does not require a real database;
   database and authentication behavior remain covered by the integration suite.
@@ -56,8 +60,9 @@ are implementation artifacts, not deployment targets. Package cleanup policies
 should preserve release tags and current caches. GitHub package access policies
 must allow this repository's `GITHUB_TOKEN` to push its packages.
 
-GitHub branch protection rules should require **Build, tests and deployment
-validation**, replacing the former **test-and-aot-build** check if configured.
+GitHub branch protection rules should require **Build and all tests** and
+**Deployment bundle validation**, replacing the former **test-and-aot-build** check
+if configured.
 For native validation without publishing, select **Actions → CI → Run workflow**
 and the desired branch. No version tag is created by the workflow.
 
