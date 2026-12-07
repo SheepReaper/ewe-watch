@@ -9,6 +9,11 @@ container compilation. It does not deploy to production or publish MCP metadata.
 | Manual workflow dispatch | Yes | Yes | x64 + ARM64 | None |
 | Push `vMAJOR.MINOR.PATCH[-prerelease]` | Yes | Yes | x64 + ARM64 | Images, caches, release manifests |
 
+Only a **push event on a version tag** can write images, registry caches, or release
+manifests. Manual dispatch remains validation-only even when its selected ref is a
+tag. Event-specific workflow concurrency groups keep manual runs from interfering
+with real tag-push releases.
+
 ## Check safety
 
 - Unit, PostgreSQL/Keycloak integration, and agent scenario tests all remain.
@@ -25,6 +30,11 @@ container compilation. It does not deploy to production or publish MCP metadata.
   Bundle generation and managed tests run in parallel; native builds can begin as
   soon as the bundle is ready. Staging image/cache writes may precede test completion,
   but release-version and latest tags cannot.
+- Release promotion uses GitHub's FIFO `queue: max` so newer pending promotions
+  do not replace older ones. GitHub permits up to 100 pending jobs in this queue;
+  additional jobs are cancelled at that documented limit. The pinned actionlint
+  version does not yet recognize `concurrency.queue`, so only its unknown-key
+  diagnostic for that property is ignored; GitHub still validates the workflow.
 - Tag builds also start the native API image on each architecture and check liveness
   and the MCP server card. This startup smoke test does not require a real database;
   database and authentication behavior remain covered by the integration suite.
@@ -70,3 +80,4 @@ and the desired branch. No version tag is created by the workflow.
 
 References: [native hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners),
 [Docker's distributed multi-platform builds](https://docs.docker.com/build/ci/github-actions/multi-platform/).
+[GitHub release concurrency queues](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
