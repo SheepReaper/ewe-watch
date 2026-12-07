@@ -56,12 +56,15 @@ $name = [uri]::EscapeDataString($manifest.name)
 $version = [uri]::EscapeDataString($manifest.version)
 $entryUrl = "https://registry.modelcontextprotocol.io/v0.1/servers/$name/versions/$version"
 $entry = $null
+$versionMissing = $false
 try { $entry = Invoke-RestMethod $entryUrl -TimeoutSec 30 }
 catch {
     # Only an explicit 404 permits publication; outages/auth errors must fail closed.
     if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
+    $versionMissing = $true
 }
-if ($null -ne $entry) {
+if (!$versionMissing) {
+    if ($null -eq $entry) { throw 'Received an empty registry response without a 404. Publication refused.' }
     if (!(Test-MetadataMatch $entry.server)) { throw 'This registry version already exists with different metadata. Choose a new version.' }
     if ($entry._meta.'io.modelcontextprotocol.registry/official'.status -ne 'active') {
         throw 'This registry version exists but is not active. Review its lifecycle status manually.'

@@ -18,6 +18,7 @@ function Invoke-RestMethod {
         $response = [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]$global:McpRegistryTestState.RegistryStatus)
         throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('Registry response', $response)
     }
+    if ($global:McpRegistryTestState.NullLookup) { return $null }
     $server = $global:McpRegistryTestState.Manifest | ConvertTo-Json -Depth 20 | ConvertFrom-Json
     if ($global:McpRegistryTestState.Conflict -or ($global:McpRegistryTestState.Published -and $global:McpRegistryTestState.BadVerification)) { $server.description = 'Conflicting metadata' }
     $reordered = [ordered]@{}
@@ -42,6 +43,7 @@ function Test-Case {
     $global:McpRegistryTestState.Manifest = Get-Content (Join-Path $root 'server.json') -Raw | ConvertFrom-Json
     $global:McpRegistryTestState.DeployedVersion = $global:McpRegistryTestState.Manifest.version
     $global:McpRegistryTestState.RegistryStatus = 200
+    $global:McpRegistryTestState.NullLookup = $false
     $global:McpRegistryTestState.Lifecycle = 'active'
     $global:McpRegistryTestState.Conflict = $global:McpRegistryTestState.BadVerification = $global:McpRegistryTestState.BadValidation = $global:McpRegistryTestState.BadPublish = $global:McpRegistryTestState.BadLogin = $global:McpRegistryTestState.Published = $false
     $global:McpRegistryTestState.Tag = "v$($global:McpRegistryTestState.Manifest.version)"
@@ -76,6 +78,7 @@ try {
     }
     Test-Case 'Dry run never authenticates or publishes' { $global:McpRegistryTestState.RegistryStatus = 404 } -Publish $false
     Test-Case 'Unavailable registry does not mean missing version' { $global:McpRegistryTestState.RegistryStatus = 503 } 'Registry response'
+    Test-Case 'Successful null lookup cannot authenticate or publish' { $global:McpRegistryTestState.NullLookup = $true } 'empty registry response'
     Test-Case 'Undeployed version cannot publish' { $global:McpRegistryTestState.DeployedVersion = '0.0.0' } 'Deploy the matching'
     Test-Case 'Tag must match manifest' { $global:McpRegistryTestState.Tag = 'v999.0.0'; $global:McpRegistryTestState.ExpectedCommands = @() } 'does not match'
     Test-Case 'Source version must match manifest' {
