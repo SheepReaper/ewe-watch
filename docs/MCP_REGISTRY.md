@@ -60,6 +60,6 @@ GitHub confirms inclusion; do not file duplicate requests for subsequent release
 
 The script is an explicit post-deployment release step. It does not change the
 existing CI/deployment pipeline, publish on every push, or copy local credentials
-into CI. This checkout currently has no GitHub remote. If publishing later moves
-to GitHub Actions, use the official registry's GitHub OIDC authentication with a
+into CI. If publishing later moves to GitHub Actions, use the official
+registry's GitHub OIDC authentication with a
 verified publishing namespace instead of storing a personal token.
