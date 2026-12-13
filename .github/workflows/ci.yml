@@ -33,7 +33,7 @@ jobs:
       - name: Verify MCP publication safety gates
         shell: pwsh
         run: ./tests/automation/Publish-McpRegistry.Tests.ps1
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           global-json-file: global.json
       - name: Build managed binaries (retain AOT and trimming diagnostics)
@@ -54,7 +54,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           global-json-file: global.json
       - name: Install pinned Aspire CLI
