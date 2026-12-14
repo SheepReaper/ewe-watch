@@ -27,9 +27,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Validate GitHub Actions syntax
-        # actionlint 1.7.12 predates GitHub's documented concurrency.queue property.
+        # actionlint 1.7.12 predates GitHub's documented concurrency.queue property and the ubuntu-26.04 runner label.
         # Ignore only that unknown-key diagnostic; GitHub validates queue semantics.
-        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -shellcheck= -pyflakes= -ignore 'unexpected key "queue" for "concurrency" section'
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -shellcheck= -pyflakes= -ignore 'unexpected key "queue" for "concurrency" section' -ignore 'label "ubuntu-26.04" is unknown'
       - name: Verify MCP publication safety gates
         shell: pwsh
         run: ./tests/automation/Publish-McpRegistry.Tests.ps1
