@@ -41,7 +41,7 @@ jobs:
         run: dotnet build EweWatch.slnx -c Release
       - name: Run all unit, integration and agent scenario tests
         run: dotnet test --solution EweWatch.slnx -c Release --no-build --report-xunit-trx --results-directory artifacts/test-results --results-directory-layout per-module
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: test-results
@@ -76,7 +76,7 @@ jobs:
             sed -i "s|ghcr.io/$repository/api:latest|ghcr.io/$repository/api:$GITHUB_REF_NAME|g; s|ghcr.io/$repository/migrations:latest|ghcr.io/$repository/migrations:$GITHUB_REF_NAME|g" artifacts/aspire-publish/compose.yml
           fi
           docker stack config -c artifacts/aspire-publish/compose.yml > /dev/null
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: deployment-bundle
           path: artifacts/aspire-publish/
@@ -103,7 +103,7 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: deployment-bundle
           path: artifacts/aspire-publish
@@ -174,7 +174,7 @@ jobs:
           mkdir -p digests
           printf '%s' "$API_DIGEST" > digests/api-${{ matrix.arch }}
           printf '%s' "$MIGRATIONS_DIGEST" > digests/migrations-${{ matrix.arch }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
         with:
           name: digests-${{ matrix.arch }}
@@ -195,7 +195,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: digests-*
           path: digests
