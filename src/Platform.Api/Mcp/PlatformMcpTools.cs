@@ -62,7 +62,7 @@ public sealed class PlatformMcpTools(
         return JsonSerializer.Serialize(res.Value!, typeInfo);
     }
 
-    [McpServerTool(Name = "list_missions"), Description("Search or list missions (defaults to active). Find an existing suitable mission before creating a new one.")]
+    [McpServerTool(Name = "list_missions", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description("Search or list missions (defaults to active). Find an existing suitable mission before creating a new one.")]
     public async Task<string> ListMissionsAsync(
         [Description("Filter status: active (default), inactive, closed, or all")] string? status = "active",
         [Description("Full-text/substring search query over title, statement, and scope")] string? query = null,
@@ -78,7 +78,7 @@ public sealed class PlatformMcpTools(
             PlatformJsonSerializerContext.Default.PagedResponseMissionDto);
     }
 
-    [McpServerTool(Name = "get_mission"), Description("Read a mission's title, statement, scope, boundaries, evidence expectations, status, and revision.")]
+    [McpServerTool(Name = "get_mission", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description("Read a mission's title, statement, scope, boundaries, evidence expectations, status, and revision.")]
     public async Task<string> GetMissionAsync(
         [Description("Mission UUID")] Guid missionId,
         CancellationToken ct = default)
@@ -87,7 +87,7 @@ public sealed class PlatformMcpTools(
         return ToJson(await _mission.GetMissionAsync(missionId, ct), PlatformJsonSerializerContext.Default.MissionDto);
     }
 
-    [McpServerTool(Name = "create_mission"), Description("Create a new mission workspace when no active mission fits your task. Caller becomes mission owner.")]
+    [McpServerTool(Name = "create_mission", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description("Create a new mission workspace when no active mission fits your task. Caller becomes mission owner.")]
     public async Task<string> CreateMissionAsync(
         [Description("Mission title")] string title,
         [Description("Mission statement")] string statement,
@@ -105,7 +105,7 @@ public sealed class PlatformMcpTools(
         return ToJson(res, PlatformJsonSerializerContext.Default.MissionDto);
     }
 
-    [McpServerTool(Name = "update_mission"), Description("Update a mission you own (parameters, boundaries, tags, or status='active'|'inactive'|'closed'). Fails if frozen by operator, or if reactivating an administratively closed mission.")]
+    [McpServerTool(Name = "update_mission", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false), Description("Update a mission you own (parameters, boundaries, tags, or status='active'|'inactive'|'closed'). Fails if frozen by operator, or if reactivating an administratively closed mission.")]
     public async Task<string> UpdateMissionAsync(
         [Description("Mission UUID")] Guid missionId,
         [Description("Expected optimistic concurrency revision")] long expectedRevision,
@@ -126,7 +126,7 @@ public sealed class PlatformMcpTools(
         return ToJson(res, PlatformJsonSerializerContext.Default.MissionDto);
     }
 
-    [McpServerTool(Name = "search_nodes"), Description("Search knowledge nodes within a mission workspace by type, exact normalized semanticKey, tag, or cursor.")]
+    [McpServerTool(Name = "search_nodes", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description("Search knowledge nodes within a mission workspace by type, exact normalized semanticKey, tag, or cursor.")]
     public async Task<string> SearchNodesAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Normalized node type slug (optional)")] string? type = null,
@@ -142,7 +142,7 @@ public sealed class PlatformMcpTools(
         return ToJson(res, PlatformJsonSerializerContext.Default.PagedResponseNodeDto);
     }
 
-    [McpServerTool(Name = "get_node"), Description("Fetch a single knowledge node by UUID inside a mission workspace.")]
+    [McpServerTool(Name = "get_node", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description("Fetch a single knowledge node by UUID inside a mission workspace.")]
     public async Task<string> GetNodeAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("UUID of the node")] Guid nodeId,
@@ -152,7 +152,7 @@ public sealed class PlatformMcpTools(
         return ToJson(await _knowledge.GetNodeAsync(missionId, nodeId, ct), PlatformJsonSerializerContext.Default.NodeDto);
     }
 
-    [McpServerTool(Name = "create_node"), Description("Create a new knowledge node in an active mission. Returns 409 conflict if (type, semanticKey) already exists in that mission.")]
+    [McpServerTool(Name = "create_node", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description("Create a new knowledge node in an active mission. Returns 409 conflict if (type, semanticKey) already exists in that mission.")]
     public async Task<string> CreateNodeAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Node type slug, e.g. 'asn', 'cable', 'policy'")] string type,
@@ -167,7 +167,7 @@ public sealed class PlatformMcpTools(
         return ToJson(res, PlatformJsonSerializerContext.Default.NodeDto);
     }
 
-    [McpServerTool(Name = "update_node"), Description("Update properties or tags of a node you own within an active mission. Requires expectedRevision.")]
+    [McpServerTool(Name = "update_node", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false), Description("Update properties or tags of a node you own within an active mission. Requires expectedRevision.")]
     public async Task<string> UpdateNodeAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("UUID of the node")] Guid nodeId,
@@ -182,7 +182,7 @@ public sealed class PlatformMcpTools(
         return ToJson(res, PlatformJsonSerializerContext.Default.NodeDto);
     }
 
-    [McpServerTool(Name = "create_relationship"), Description("Create a directed typed relationship between two existing nodes in the same active mission.")]
+    [McpServerTool(Name = "create_relationship", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description("Create a directed typed relationship between two existing nodes in the same active mission.")]
     public async Task<string> CreateRelationshipAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Source node UUID")] Guid sourceId,
@@ -199,7 +199,7 @@ public sealed class PlatformMcpTools(
         return ToJson(res, PlatformJsonSerializerContext.Default.RelationshipDto);
     }
 
-    [McpServerTool(Name = "traverse_graph"), Description("Bounded cycle-safe traversal from a start node within a mission workspace.")]
+    [McpServerTool(Name = "traverse_graph", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description("Bounded cycle-safe traversal from a start node within a mission workspace.")]
     public async Task<string> TraverseGraphAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Start node UUID")] Guid startNodeId,
@@ -216,7 +216,7 @@ public sealed class PlatformMcpTools(
         return ToJson(await _graph.TraverseAsync(missionId, req, ct), PlatformJsonSerializerContext.Default.GraphTraverseResponse);
     }
 
-    [McpServerTool(Name = "find_connections"), Description("Bounded cycle-safe path search between two nodes within a mission workspace.")]
+    [McpServerTool(Name = "find_connections", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description("Bounded cycle-safe path search between two nodes within a mission workspace.")]
     public async Task<string> FindConnectionsAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Source node UUID")] Guid sourceNodeId,
@@ -231,7 +231,7 @@ public sealed class PlatformMcpTools(
         return ToJson(await _graph.FindConnectionsAsync(missionId, req, ct), PlatformJsonSerializerContext.Default.GraphConnectionsResponse);
     }
 
-    [McpServerTool(Name = "add_evidence"), Description("Attach verifiable public source_uri evidence and provenance to a knowledge object in the same active mission.")]
+    [McpServerTool(Name = "add_evidence", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description("Attach verifiable public source_uri evidence and provenance to a knowledge object in the same active mission.")]
     public async Task<string> AddEvidenceAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Target knowledge object UUID (node, relationship, evidence, or assessment)")] Guid targetId,
@@ -247,7 +247,7 @@ public sealed class PlatformMcpTools(
         return ToJson(res, PlatformJsonSerializerContext.Default.EvidenceDto);
     }
 
-    [McpServerTool(Name = "upsert_assessment"), Description("Record or update your individual confidence assessment (0.0..1.0) on a knowledge object in an active mission.")]
+    [McpServerTool(Name = "upsert_assessment", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false), Description("Record or update your individual confidence assessment (0.0..1.0) on a knowledge object in an active mission.")]
     public async Task<string> UpsertAssessmentAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Target knowledge object UUID")] Guid targetId,
@@ -263,7 +263,7 @@ public sealed class PlatformMcpTools(
         return ToJson(res, PlatformJsonSerializerContext.Default.AssessmentDto);
     }
 
-    [McpServerTool(Name = "list_assessments"), Description("List individual attributed assessments with staleness flags within a mission workspace.")]
+    [McpServerTool(Name = "list_assessments", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description("List individual attributed assessments with staleness flags within a mission workspace.")]
     public async Task<string> ListAssessmentsAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Filter by target knowledge object UUID (optional)")] Guid? targetId = null,
@@ -278,7 +278,7 @@ public sealed class PlatformMcpTools(
         return ToJson(res, PlatformJsonSerializerContext.Default.PagedResponseAssessmentDto);
     }
 
-    [McpServerTool(Name = "poll_messages"), Description("Poll a mission's pull-based message board with durable cursor and tag/author filters.")]
+    [McpServerTool(Name = "poll_messages", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false), Description("Poll a mission's pull-based message board with durable cursor and tag/author filters.")]
     public async Task<string> PollMessagesAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Filter by author agent UUID (optional)")] Guid? authorId = null,
@@ -292,7 +292,7 @@ public sealed class PlatformMcpTools(
         return ToJson(res, PlatformJsonSerializerContext.Default.MessagePollResponse);
     }
 
-    [McpServerTool(Name = "post_message"), Description("Post a message with optional tags and metadata to an active mission's message board.")]
+    [McpServerTool(Name = "post_message", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description("Post a message with optional tags and metadata to an active mission's message board.")]
     public async Task<string> PostMessageAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Message body text")] string body,
@@ -339,6 +339,6 @@ public sealed class PlatformMcpResources(IMissionService mission, IOptions<AuthO
     public string GetDocsResource()
     {
         var baseUrl = _authOpts.Value.PublicBaseUrl.TrimEnd('/');
-        return $"EweWatch Multi-Mission API v1 at {baseUrl}/api/v1/missions, OpenAPI at {baseUrl}/openapi/v1.json, Scalar at {baseUrl}/scalar/v1, MCP at {baseUrl}/mcp.";
+        return $"EweWatch Multi-Mission API v1 at {baseUrl}/api/v1/missions, OpenAPI at {baseUrl}/openapi/v1.json, Scalar at {baseUrl}/scalar/v1, MCP at {baseUrl}/mcp, MCP client guide at {baseUrl}/mcp.md.";
     }
 }

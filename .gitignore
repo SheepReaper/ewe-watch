@@ -12,6 +12,7 @@ coverage/
 *.spdx.json
 
 # IDE, editor, and package artifacts
+tests/mcp-client/node_modules/
 .vs/
 .vscode/
 .idea/

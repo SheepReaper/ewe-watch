@@ -94,4 +94,3 @@ try {
     if(-not $resolved.StartsWith([IO.Path]::GetTempPath(),[StringComparison]::OrdinalIgnoreCase)){throw 'Refusing unexpected cleanup path.'}
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }
-

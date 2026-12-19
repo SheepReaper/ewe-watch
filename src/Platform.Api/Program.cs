@@ -175,6 +175,24 @@ builder.Services.AddMcpServer(options =>
 var app = builder.Build();
 var problemDetails = app.Services.GetRequiredService<IProblemDetailsService>();
 
+// Streamable HTTP requires rejecting cross-origin browser requests at the MCP endpoint.
+var mcpOrigin = new Uri(app.Services.GetRequiredService<IOptions<AuthOptions>>().Value.PublicBaseUrl);
+app.Use(async (ctx, next) =>
+{
+    if (ctx.Request.Path.Equals("/mcp", StringComparison.OrdinalIgnoreCase) &&
+        ctx.Request.Headers.TryGetValue("Origin", out var origin) &&
+        (origin.Count != 1 || !Uri.TryCreate(origin[0], UriKind.Absolute, out var requestedOrigin) ||
+         !string.IsNullOrEmpty(requestedOrigin.UserInfo) || requestedOrigin.AbsolutePath != "/" ||
+         !string.IsNullOrEmpty(requestedOrigin.Query) || !string.IsNullOrEmpty(requestedOrigin.Fragment) ||
+         Uri.Compare(requestedOrigin, mcpOrigin, UriComponents.SchemeAndServer,
+             UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) != 0))
+    {
+        ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+        return;
+    }
+    await next();
+});
+
 app.Use(async (ctx, next) =>
 {
     const long maxBodyBytes = 262_144;

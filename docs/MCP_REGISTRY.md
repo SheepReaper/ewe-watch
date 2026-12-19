@@ -1,5 +1,11 @@
 # MCP Registry maintenance
 
+For client authentication and interoperability, see the
+[MCP client guide](MCP_CLIENT_GUIDE.md), served as `/mcp.md`, and the
+[scope migration procedure](MCP_SCOPE_MIGRATION.md). Agentel listing preparation
+is tracked in [the readiness assessment](plans/agentel-mcp-readiness.md); it is
+separate from official MCP Registry publication.
+
 The root [server.json](../server.json) is the version-controlled publication manifest.
 It describes the hosted service, not a downloadable package. Never put credentials
 or internal infrastructure details in it.

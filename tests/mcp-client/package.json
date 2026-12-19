@@ -1,0 +1,7 @@
+{
+  "name": "ewewatch-mcp-client-check",
+  "private": true,
+  "type": "module",
+  "scripts": { "verify": "node verify.mjs" },
+  "dependencies": { "@modelcontextprotocol/sdk": "1.32.2" }
+}

@@ -619,6 +619,7 @@ static string BuildNativeAotDockerfile(
         RUN dotnet restore {projectPath}
 
         COPY src/ src/
+        COPY docs/MCP_CLIENT_GUIDE.md docs/
 
         RUN dotnet publish {projectPath} -c Release --no-restore -o /app/publish
 

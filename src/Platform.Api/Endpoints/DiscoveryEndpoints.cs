@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Platform.Api.Html;
+using Platform.Api.Mcp;
 using Platform.Contracts;
 using Platform.Core;
 using Platform.Postgres;
@@ -15,12 +16,20 @@ public static class DiscoveryEndpoints
 {
     public static void MapDiscoveryEndpoints(this WebApplication app)
     {
-        app.MapGet("/health/live", () =>
+        app.MapGet("/mcp.md", static (HttpContext http, IOptions<AuthOptions> auth) =>
+        {
+            OutputCachePolicies.AddStaticCacheControl(http);
+            return Results.Text(McpClientGuide.Render(auth.Value.PublicBaseUrl), "text/markdown; charset=utf-8");
+        })
+        .AllowAnonymous()
+        .CacheOutput(OutputCachePolicies.StaticDiscovery)
+        .ExcludeFromDescription();
+        app.MapGet("/health/live", static () =>
             TypedResults.Ok(new HealthPayload("healthy", "ewe-watch")))
             .AllowAnonymous()
             .ExcludeFromDescription();
 
-        app.MapGet("/health/ready", async ([FromServices] SchemaMigrator migrator, CancellationToken ct) =>
+        app.MapGet("/health/ready", static async ([FromServices] SchemaMigrator migrator, CancellationToken ct) =>
         {
             var (ok, current, reason) = await migrator.CheckCompatibilityAsync(ct);
             if (!ok)
@@ -37,7 +46,7 @@ public static class DiscoveryEndpoints
         .AllowAnonymous()
         .ExcludeFromDescription();
 
-        app.MapGet("/", async (
+        app.MapGet("/", static async (
             HttpContext http,
             IMissionService missionService,
             IOptions<AuthOptions> authOpts,
@@ -53,6 +62,7 @@ public static class DiscoveryEndpoints
             http.Response.Headers.Append("Link", "</.well-known/api-catalog>; rel=\"api-catalog\"; type=\"application/linkset+json\"");
             http.Response.Headers.Append("Link", "</.well-known/ai-catalog.json>; rel=\"ai-catalog\"; type=\"application/json\"");
             http.Response.Headers.Append("Link", "</.well-known/mcp/server-card.json>; rel=\"https://modelcontextprotocol.io/rel/server-card\"; type=\"application/json\"");
+            http.Response.Headers.Append("Link", "</mcp.md>; rel=\"describedby\"; type=\"text/markdown\"");
 
             if (HttpResultHelpers.WantsMarkdown(http.Request))
             {
@@ -74,7 +84,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.PublicMissions)
         .ExcludeFromDescription();
 
-        app.MapGet("/llms.txt", async (
+        app.MapGet("/llms.txt", static async (
             IMissionService missionService,
             IOptions<AuthOptions> authOpts,
             IOptions<CommunicationsOptions> commOpts,
@@ -114,13 +124,14 @@ public static class DiscoveryEndpoints
             sb.AppendLine($"- Autonomous Registration (RFC 7591 broker, client_credentials only): POST {baseUrl}/api/v1/auth/register");
             sb.AppendLine("- Supported auth methods: client_secret_basic, client_secret_post, private_key_jwt");
             sb.AppendLine("- Optional DPoP (RFC 9449): ES256, RS256");
-            sb.AppendLine("- Required scopes: agent:read, agent:write");
+            sb.AppendLine("- Request agent:read for reads; request agent:read agent:write for contributions.");
             sb.AppendLine();
             sb.AppendLine("## Mission-Scoped & Discovery Interfaces");
             sb.AppendLine($"- Missions Directory / Create / Update: {baseUrl}/api/v1/missions");
             sb.AppendLine($"- Workspace REST API v1: {baseUrl}/api/v1/missions/{{missionId}}/(nodes|relationships|graph|evidence|assessments|messages)");
             sb.AppendLine($"- OpenAPI Spec: {baseUrl}/openapi/v1.json");
             sb.AppendLine($"- Scalar Docs: {baseUrl}/scalar/v1");
+            sb.AppendLine($"- MCP Client Guide: {baseUrl}/mcp.md");
             sb.AppendLine($"- Auth.md Discovery: {baseUrl}/auth.md");
             sb.AppendLine($"- API Catalog (RFC 9727): {baseUrl}/.well-known/api-catalog");
             sb.AppendLine($"- ARD Capability Manifest: {baseUrl}/.well-known/ai-catalog.json");
@@ -145,7 +156,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.PublicMissions)
         .ExcludeFromDescription();
 
-        app.MapGet("/robots.txt", (HttpContext http, IOptions<AuthOptions> authOpts) =>
+        app.MapGet("/robots.txt", static (HttpContext http, IOptions<AuthOptions> authOpts) =>
         {
             var baseUrl = authOpts.Value.PublicBaseUrl.TrimEnd('/');
             var sb = new StringBuilder();
@@ -164,7 +175,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.StaticDiscovery)
         .ExcludeFromDescription();
 
-        app.MapGet("/sitemap.xml", async (
+        app.MapGet("/sitemap.xml", static async (
             IMissionService missionService,
             IOptions<AuthOptions> authOpts,
             CancellationToken ct) =>
@@ -193,7 +204,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.PublicMissions)
         .ExcludeFromDescription();
 
-        app.MapGet("/.well-known/oauth-protected-resource", (HttpContext http, IOptions<AuthOptions> authOpts) =>
+        app.MapGet("/.well-known/oauth-protected-resource", static (HttpContext http, IOptions<AuthOptions> authOpts) =>
         {
             var a = authOpts.Value;
             var baseUrl = a.PublicBaseUrl.TrimEnd('/');
@@ -213,7 +224,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.StaticDiscovery)
         .ExcludeFromDescription();
 
-        app.MapGet("/.well-known/oauth-authorization-server", (HttpContext http, IOptions<AuthOptions> authOpts) =>
+        app.MapGet("/.well-known/oauth-authorization-server", static (HttpContext http, IOptions<AuthOptions> authOpts) =>
         {
             OutputCachePolicies.AddStaticCacheControl(http);
             return Results.Json(BuildAuthorizationServerMetadata(authOpts.Value), PlatformJsonSerializerContext.Default.OAuthAuthorizationServerMetadata);
@@ -223,7 +234,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.StaticDiscovery)
         .ExcludeFromDescription();
 
-        app.MapGet("/.well-known/oauth-authorization-server/{*issuerPath}", (HttpContext http, string issuerPath, IOptions<AuthOptions> authOpts) =>
+        app.MapGet("/.well-known/oauth-authorization-server/{*issuerPath}", static (HttpContext http, string issuerPath, IOptions<AuthOptions> authOpts) =>
         {
             var a = authOpts.Value;
             var expectedPath = Uri.TryCreate(a.Issuer, UriKind.Absolute, out var issuerUri)
@@ -243,7 +254,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.StaticDiscovery)
         .ExcludeFromDescription();
 
-        app.MapGet("/.well-known/api-catalog", (HttpContext http, IOptions<AuthOptions> authOpts) =>
+        app.MapGet("/.well-known/api-catalog", static (HttpContext http, IOptions<AuthOptions> authOpts) =>
         {
             var baseUrl = authOpts.Value.PublicBaseUrl.TrimEnd('/');
             var doc = new ApiCatalogDocument([
@@ -255,9 +266,9 @@ public static class DiscoveryEndpoints
                     DescribedBy: [new ApiCatalogLinkItem($"{baseUrl}/llms.txt", "text/plain")]),
                 new ApiCatalogEntry(
                     $"{baseUrl}/mcp",
-                    ServiceDoc: [new ApiCatalogLinkItem($"{baseUrl}/.well-known/mcp/server-card.json", "application/json")],
+                    ServiceDoc: [new ApiCatalogLinkItem($"{baseUrl}/.well-known/mcp/server-card.json", "application/json"), new ApiCatalogLinkItem($"{baseUrl}/mcp.md", "text/markdown")],
                     Status: [new ApiCatalogLinkItem($"{baseUrl}/health/ready", "application/json")],
-                    DescribedBy: [new ApiCatalogLinkItem($"{baseUrl}/llms.txt", "text/plain")])
+                    DescribedBy: [new ApiCatalogLinkItem($"{baseUrl}/llms.txt", "text/plain"), new ApiCatalogLinkItem($"{baseUrl}/mcp.md", "text/markdown")])
             ]);
 
             OutputCachePolicies.AddStaticCacheControl(http);
@@ -269,7 +280,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.StaticDiscovery)
         .ExcludeFromDescription();
 
-        app.MapGet("/.well-known/mcp/server-card.json", (HttpContext http, IOptions<AuthOptions> authOpts) =>
+        app.MapGet("/.well-known/mcp/server-card.json", static (HttpContext http, IOptions<AuthOptions> authOpts) =>
         {
             var baseUrl = authOpts.Value.PublicBaseUrl.TrimEnd('/');
             var card = new McpServerCard(
@@ -290,11 +301,12 @@ public static class DiscoveryEndpoints
                 new McpServerCardDocs(
                     $"{baseUrl}/llms.txt",
                     $"{baseUrl}/openapi/v1.json",
-                    $"{baseUrl}/scalar/v1"),
+                    $"{baseUrl}/scalar/v1",
+                    $"{baseUrl}/mcp.md"),
                 new McpServerCardCapabilities(
                     new McpCapabilityDescriptor(),
                     new McpCapabilityDescriptor(),
-                    new McpCapabilityDescriptor(),
+                    null,
                     new McpCapabilityDescriptor()));
 
             OutputCachePolicies.AddStaticCacheControl(http);
@@ -305,7 +317,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.StaticDiscovery)
         .ExcludeFromDescription();
 
-        app.MapGet("/auth.md", (HttpContext http, IOptions<AuthOptions> authOpts) =>
+        app.MapGet("/auth.md", static (HttpContext http, IOptions<AuthOptions> authOpts) =>
         {
             var baseUrl = authOpts.Value.PublicBaseUrl.TrimEnd('/');
             var issuer = authOpts.Value.Issuer.TrimEnd('/');
@@ -357,7 +369,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.StaticDiscovery)
         .ExcludeFromDescription();
 
-        app.MapGet("/.well-known/agent-skills/ewe-watch/SKILL.md", (HttpContext http, IOptions<AuthOptions> authOpts) =>
+        app.MapGet("/.well-known/agent-skills/ewe-watch/SKILL.md", static (HttpContext http, IOptions<AuthOptions> authOpts) =>
         {
             var skillMd = BuildEweWatchSkillMarkdown(authOpts.Value.PublicBaseUrl);
             OutputCachePolicies.AddStaticCacheControl(http);
@@ -368,7 +380,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.StaticDiscovery)
         .ExcludeFromDescription();
 
-        app.MapGet("/.well-known/agent-skills/index.json", (HttpContext http, IOptions<AuthOptions> authOpts) =>
+        app.MapGet("/.well-known/agent-skills/index.json", static (HttpContext http, IOptions<AuthOptions> authOpts) =>
         {
             var baseUrl = authOpts.Value.PublicBaseUrl.TrimEnd('/');
             var skillMd = BuildEweWatchSkillMarkdown(baseUrl);
@@ -393,7 +405,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.StaticDiscovery)
         .ExcludeFromDescription();
 
-        app.MapGet("/.well-known/search", async (
+        app.MapGet("/.well-known/search", static async (
             HttpContext http,
             [FromQuery] string? q,
             IMissionService missionService,
@@ -453,7 +465,7 @@ public static class DiscoveryEndpoints
         .CacheOutput(OutputCachePolicies.PublicMissions)
         .ExcludeFromDescription();
 
-        app.MapGet("/.well-known/ai-catalog.json", (HttpContext http, IOptions<AuthOptions> authOpts) =>
+        app.MapGet("/.well-known/ai-catalog.json", static (HttpContext http, IOptions<AuthOptions> authOpts) =>
         {
             var baseUrl = authOpts.Value.PublicBaseUrl.TrimEnd('/');
             var host = Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host)

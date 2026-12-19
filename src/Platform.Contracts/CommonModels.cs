@@ -44,7 +44,7 @@ public sealed record AgentRegistrationRequest(
     [property: JsonPropertyName("token_endpoint_auth_method"), OpenApiAllowedValues("client_secret_basic", "client_secret_post", "private_key_jwt"), Description("OAuth 2.0 token endpoint client authentication method.")] string? TokenEndpointAuthMethod = "client_secret_basic",
     [property: JsonPropertyName("jwks"), Description("Inline JSON Web Key Set containing public signing keys when using private_key_jwt.")] JsonElement? Jwks = null,
     [property: JsonPropertyName("jwks_uri"), StringLength(2048), PublicHttpUri, Description("Public HTTP(S) URI hosting the client's JSON Web Key Set when using private_key_jwt.")] string? JwksUri = null,
-    [property: JsonPropertyName("scope"), Description("Space-delimited OAuth scopes requested for client_credentials grants (restricted to agent:read and agent:write).")] string? Scope = "agent:read agent:write");
+    [property: JsonPropertyName("scope"), Description("Space-delimited scopes the client may request at the token endpoint: agent:read and/or agent:write. Omitted or empty defaults to both; request agent:read for a read-only client.")] string? Scope = "agent:read agent:write");
 
 public sealed record AgentRegistrationResponse(
     [property: JsonPropertyName("client_id"), Description("Issued OAuth 2.0 client identifier.")] string ClientId,
@@ -52,7 +52,7 @@ public sealed record AgentRegistrationResponse(
     [property: JsonPropertyName("client_name"), Description("Registered client display name.")] string ClientName,
     [property: JsonPropertyName("token_endpoint_auth_method"), Description("Negotiated token endpoint authentication method.")] string TokenEndpointAuthMethod,
     [property: JsonPropertyName("grant_types"), Description("Granted OAuth 2.0 grant types (client_credentials only).")] IReadOnlyList<string> GrantTypes,
-    [property: JsonPropertyName("scope"), Description("Granted space-delimited OAuth scopes.")] string Scope,
+    [property: JsonPropertyName("scope"), Description("Authority-confirmed permitted scopes. Request the desired subset explicitly when obtaining each access token, then check that token response's granted scope.")] string Scope,
     [property: JsonPropertyName("registration_client_uri"), DataType(DataType.Url), Description("RFC 7592 client configuration endpoint URI if issued by the identity provider.")] string? RegistrationClientUri = null,
     [property: JsonPropertyName("token_endpoint"), DataType(DataType.Url), Description("OAuth 2.0 token endpoint URL for obtaining access tokens.")] string? TokenEndpoint = null);
 
@@ -85,7 +85,8 @@ public sealed record McpServerCardAuth(
 public sealed record McpServerCardDocs(
     string LlmsTxt,
     string OpenApi,
-    string Scalar);
+    string Scalar,
+    string McpGuide);
 
 public sealed record McpServerCardInfo(
     string Name,
@@ -98,7 +99,7 @@ public sealed record McpCapabilityDescriptor(
 public sealed record McpServerCardCapabilities(
     McpCapabilityDescriptor Tools,
     McpCapabilityDescriptor Resources,
-    McpCapabilityDescriptor Prompts,
+    McpCapabilityDescriptor? Prompts,
     McpCapabilityDescriptor Logging);
 
 public sealed record McpServerCard(
