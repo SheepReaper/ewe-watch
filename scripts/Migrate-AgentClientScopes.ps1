@@ -13,13 +13,15 @@ param(
     [string]$Realm = 'ewe-watch',
     [string[]]$ClientId = @(),
     [switch]$AllAgentClients,
+    [switch]$RealmOnly,
     [Parameter(Mandatory)][string]$JournalPath,
     [switch]$Apply,
     [switch]$Rollback
 )
 $ErrorActionPreference = 'Stop'
-if ($Apply -and -not $Rollback -and -not $AllAgentClients -and -not $ClientId.Count) {
-    throw 'Select -ClientId or explicitly acknowledge -AllAgentClients. Migrated clients must send an explicit token scope.'
+if ($RealmOnly -and ($AllAgentClients -or $ClientId.Count)) { throw 'Select realm-only or existing clients, not both.' }
+if ($Apply -and -not $Rollback -and -not $RealmOnly -and -not $AllAgentClients -and -not $ClientId.Count) {
+    throw 'Select -RealmOnly, -ClientId, or explicitly acknowledge -AllAgentClients. Migrated clients must send an explicit token scope.'
 }
 if ($KeycloakBaseUrl.Scheme -ne 'https' -and -not ($KeycloakBaseUrl.Scheme -eq 'http' -and $KeycloakBaseUrl.IsLoopback)) {
     throw 'Use HTTPS, or loopback HTTP for an isolated rehearsal.'
@@ -92,7 +94,7 @@ if ($Rollback) {
 if (Test-Path -LiteralPath $JournalPath) { throw 'Journal already exists; reconcile or roll it back rather than overwriting evidence.' }
 $clients=[Collections.Generic.List[object]]::new()
 $matchedClients=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-for ($first=0; ; $first+=100) {
+for ($first=0; -not $RealmOnly; $first+=100) {
     $page=@(Request "/clients?first=$first&max=100")
     foreach ($client in $page) {
         if ($client.protocol -ne 'openid-connect' -or -not $client.serviceAccountsEnabled -or $client.standardFlowEnabled -or $client.implicitFlowEnabled -or $client.directAccessGrantsEnabled -or $client.publicClient) { continue }

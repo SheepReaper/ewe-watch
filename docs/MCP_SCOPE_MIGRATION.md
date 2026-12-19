@@ -55,8 +55,11 @@ pwsh -NoProfile -File scripts/Migrate-AgentClientScopes.ps1 `
   -ClientId 'EXISTING_AGENT_CLIENT_ID' -Apply
 ```
 
-`-AllAgentClients` is an explicit alternative to `-ClientId`; use it only after
-checking **all** matching consumers. An apply without either selection is refused.
+`-RealmOnly` applies realm defaults and required scope mappers without changing
+any existing client's assignments. Use it when legacy callers have not yet been
+updated to request explicit token scopes. `-AllAgentClients` is an explicit
+alternative to `-ClientId`; use it only after checking **all** matching consumers.
+An apply without one of these selections is refused.
 Realm defaults and permission-scope audience mappers are realm-wide even when
 client migration is selective. New registrations use the new least-privilege path;
 unselected existing clients retain their previous scope assignments.

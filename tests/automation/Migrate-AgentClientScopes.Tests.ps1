@@ -52,6 +52,14 @@ try {
     Assert ('agent:write' -in $before.scope.Split(' ')) 'Fixture did not reproduce the original downscoping defect.'
     $subject=(Claims $before.access_token).sub
     $migration="$root/scripts/Migrate-AgentClientScopes.ps1"
+    $realmJournal="$fixture/realm-only.json"
+    $realmDry=& $migration -KeycloakBaseUrl $base -JournalPath $realmJournal -RealmOnly|ConvertFrom-Json
+    Assert ($realmDry.dryRun -and $realmDry.clients -eq 0 -and -not(Test-Path $realmJournal)) 'Realm-only dry-run selected clients or wrote a journal.'
+    $realmResult=& $migration -KeycloakBaseUrl $base -JournalPath $realmJournal -RealmOnly -Apply|ConvertFrom-Json
+    Assert ($realmResult.applied -and $realmResult.clients -eq 0) 'Realm-only apply failed.'
+    Assert ('agent:write' -in (Token 'agent:read').scope.Split(' ')) 'Realm-only migration changed a legacy client.'
+    $realmRollback=& $migration -KeycloakBaseUrl $base -JournalPath $realmJournal -Rollback -Apply|ConvertFrom-Json
+    Assert $realmRollback.rolledBack 'Realm-only rollback failed.'
     $journal="$fixture/journal.json"
     $dry=& $migration -KeycloakBaseUrl $base -JournalPath $journal -ClientId legacy-agent|ConvertFrom-Json
     Assert ($dry.dryRun -and $dry.clients -eq 1 -and -not(Test-Path $journal)) 'Dry-run mutated or selected the wrong clients.'
