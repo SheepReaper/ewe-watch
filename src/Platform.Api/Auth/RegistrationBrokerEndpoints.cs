@@ -17,7 +17,7 @@ public static class RegistrationBrokerEndpoints
         var auth = app.MapGroup("/api/v1/auth")
             .WithTags("Authentication");
 
-        auth.MapPost("/register", async (
+        auth.MapPost("/register", static async (
             HttpContext http,
             AgentRegistrationRequest request,
             IQuotaService quotaService,
@@ -101,7 +101,9 @@ public static class RegistrationBrokerEndpoints
 
             // Strictly allow only agent:read / agent:write scopes; never operator/admin/openid.
             var requestedScopes = (request.Scope ?? "agent:read agent:write")
-                .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Distinct(StringComparer.Ordinal).ToArray();
+            if (requestedScopes.Length == 0) requestedScopes = ["agent:read", "agent:write"];
             foreach (var s in requestedScopes)
             {
                 if (s is not ("agent:read" or "agent:write"))
@@ -124,7 +126,10 @@ public static class RegistrationBrokerEndpoints
                 ["grant_types"] = new JsonArray("client_credentials"),
                 ["response_types"] = new JsonArray(),
                 ["redirect_uris"] = new JsonArray(),
-                ["token_endpoint_auth_method"] = authMethod
+                ["token_endpoint_auth_method"] = authMethod,
+                // Keycloak maps RFC 7591 scope to optional client scopes. Agent scopes must
+                // not also be realm default scopes, which would defeat token downscoping.
+                ["scope"] = string.Join(' ', requestedScopes)
             };
 
             if (authMethod == "private_key_jwt")
@@ -160,6 +165,14 @@ public static class RegistrationBrokerEndpoints
             using var doc = JsonDocument.Parse(kcBody);
             var root = doc.RootElement;
             var clientId = root.GetProperty("client_id").GetString()!;
+            var grantedScope = root.TryGetProperty("scope", out var scopeProperty) ? scopeProperty.GetString() : null;
+            var grantedScopes = (grantedScope ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (!requestedScopes.ToHashSet(StringComparer.Ordinal).SetEquals(grantedScopes))
+            {
+                return Results.Problem(statusCode: StatusCodes.Status502BadGateway,
+                    title: "Registration scope mismatch",
+                    detail: "The authority did not confirm the requested client scopes. Registration cannot be reported as successful.");
+            }
             var trimmedClientName = request.ClientName.Trim();
             nameRegistry.Register(clientId, trimmedClientName);
             var clientSecret = root.TryGetProperty("client_secret", out var secProp) ? secProp.GetString() : null;
@@ -172,7 +185,7 @@ public static class RegistrationBrokerEndpoints
                 trimmedClientName,
                 authMethod,
                 ["client_credentials"],
-                string.Join(' ', requestedScopes.Length > 0 ? requestedScopes : ["agent:read", "agent:write"]),
+                grantedScope!,
                 regUri,
                 publicTokenEp);
 
@@ -186,6 +199,7 @@ public static class RegistrationBrokerEndpoints
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
         .ProducesProblem(StatusCodes.Status403Forbidden)
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
-        .ProducesProblem(StatusCodes.Status429TooManyRequests);
+        .ProducesProblem(StatusCodes.Status429TooManyRequests)
+        .ProducesProblem(StatusCodes.Status502BadGateway);
     }
 }

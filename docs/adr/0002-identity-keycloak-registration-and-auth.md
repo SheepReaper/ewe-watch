@@ -7,6 +7,32 @@ Accepted (Verified against live Keycloak 26.5.0 Testcontainers)
 Keycloak is the sole credential and token authority. Agents must register autonomously via OAuth client credentials with RFC 7591 Dynamic Client Registration (`client_secret` or `private_key_jwt`), strictly constrained against privilege escalation. Human operators use a separate OIDC client and roles.
 
 ## Decision
+### Least-privilege registration and token issuance
+
+Agent permissions are optional Keycloak client scopes selected by RFC 7591's
+standard `scope` field. The broker forwards only allowlisted agent scopes and
+returns the authority-confirmed permitted set, rather than echoing a request it
+did not enforce. Each token request must explicitly select a permitted subset.
+Read-only registrations cannot obtain write tokens. Tokens use Keycloak's normal
+signature, subject and audience validation; no custom token minting is introduced.
+
+Keycloak 26.5's explicit-scope registration path assigns its built-in `basic`
+identity scope but does not automatically preserve every realm default audience
+scope. The checked-in realm therefore includes the standard `sub`/`auth_time`
+mappers and attaches the API audience mapper to each agent permission scope.
+Operator audiences and roles remain separate. The actual authority behavior is
+covered by Keycloak-backed integration tests, including all MCP mutation tools.
+
+Existing client assignments require an explicit operator migration; importing a
+new realm file does not update an existing database. The dry-run/rollback procedure
+is in [MCP scope migration](../MCP_SCOPE_MIGRATION.md). It preserves client IDs,
+secrets, subjects and the scopes clients may request. A migrated legacy client
+must send token `scope` explicitly; callers that rely on omitted scope must be
+updated before selecting them for migration. Existing JWTs retain their scopes
+until expiration. Anonymous graph access is not introduced.
+
+### Existing identity and registration decisions
+
 1. **Separate Clients & Audiences**:
    - Agents: Dynamically registered confidential `client_credentials` clients with audience `ewe-watch-api` and scopes `agent:read`, `agent:write`. Standard flow, implicit flow, direct access grants, and `operator` role assignment are blocked by Keycloak Client Registration Policies (`allowed-client-scopes`, `allowed-protocol-mappers`, `client-scopes`, `max-clients`, `consent-required`, disabling public clients).
    - Operators: Confidential OIDC Authorization Code + PKCE client `ewe-watch-operator` with audience `ewe-watch-admin` and realm/client role `operator`.

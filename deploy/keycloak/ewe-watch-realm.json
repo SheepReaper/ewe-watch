@@ -32,13 +32,62 @@
   },
   "clientScopes": [
     {
+      "name": "basic",
+      "description": "OpenID Connect basic identity claims (Keycloak built-in scope)",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "auth_time",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usersessionmodel-note-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.session.note": "AUTH_TIME",
+            "id.token.claim": "true",
+            "introspection.token.claim": "true",
+            "access.token.claim": "true",
+            "claim.name": "auth_time",
+            "jsonType.label": "long"
+          }
+        },
+        {
+          "name": "sub",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-sub-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
       "name": "agent:read",
       "description": "Read access to knowledge graph, evidence, assessments, and message board",
       "protocol": "openid-connect",
       "attributes": {
         "include.in.token.scope": "true",
         "display.on.consent.screen": "false"
-      }
+      },
+      "protocolMappers": [
+        {
+          "name": "ewe-watch-api-audience-mapper",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "ewe-watch-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
     },
     {
       "name": "agent:write",
@@ -47,7 +96,21 @@
       "attributes": {
         "include.in.token.scope": "true",
         "display.on.consent.screen": "false"
-      }
+      },
+      "protocolMappers": [
+        {
+          "name": "ewe-watch-api-audience-mapper",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "ewe-watch-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
     },
     {
       "name": "ewe-watch-api-audience",
@@ -140,8 +203,7 @@
     }
   ],
   "defaultDefaultClientScopes": [
-    "agent:read",
-    "agent:write",
+    "basic",
     "ewe-watch-api-audience"
   ],
   "defaultOptionalClientScopes": [],
@@ -209,6 +271,7 @@
             "true"
           ],
           "allowed-client-scopes": [
+            "basic",
             "agent:read",
             "agent:write",
             "ewe-watch-api-audience",
@@ -257,6 +320,7 @@
             "true"
           ],
           "allowed-client-scopes": [
+            "basic",
             "agent:read",
             "agent:write",
             "ewe-watch-api-audience"
