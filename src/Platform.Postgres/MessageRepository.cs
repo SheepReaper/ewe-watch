@@ -378,7 +378,7 @@ public sealed class MessageRepository(NpgsqlDataSource dataSource, Communication
                 nextCursor = null;
             }
 
-            var pollCursor = OpaqueCursor.EncodeChangeSeq(items.Count > 0 ? items.Max(x => x.ChangeSeq) : latestSeq);
+            var pollCursor = OpaqueCursor.EncodeChangeSeq(items.Count > 0 ? items.Max(static x => x.ChangeSeq) : latestSeq);
             var basePath = missionId.HasValue ? $"/api/v1/missions/{missionId.Value}/messages" : "/admin/messages";
             var links = new List<LinkDto>
             {

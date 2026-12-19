@@ -239,7 +239,7 @@ public static class SemanticHtmlRenderer
         sb.Append("<table><thead><tr><th>Title</th><th>Status</th><th>Owner</th><th>Tags</th><th>Rev</th></tr></thead><tbody>");
         foreach (var m in page.Items)
         {
-            var tagsHtml = string.Join("", m.Tags.Select(t => $"<span class=\"badge\">{E(t)}</span>"));
+            var tagsHtml = string.Join("", m.Tags.Select(static t => $"<span class=\"badge\">{E(t)}</span>"));
             var owner = m.OwnerAgentId?.ToString() ?? "operator";
             sb.Append($"<tr><td><a href=\"/api/v1/missions/{m.Id}\">{E(m.Title)}</a><br/><code>{m.Id}</code></td><td><span class=\"badge\">{E(m.Status)}</span>{(m.IsFrozen ? " <span class=\"badge\">FROZEN</span>" : "")}{(m.IsAdministrativelyClosed ? " <span class=\"badge\">ADMIN CLOSED</span>" : "")}{(!m.AllowIndexing ? " <span class=\"badge\">UNLISTED</span>" : "")}</td><td><code>{E(owner)}</code></td><td>{tagsHtml}</td><td>{m.Revision}</td></tr>");
         }
@@ -400,7 +400,7 @@ public static class SemanticHtmlRenderer
         sb.Append("<table><thead><tr><th>Type</th><th>Semantic Key</th><th>Tags</th><th>Rev</th><th>Properties</th></tr></thead><tbody>");
         foreach (var n in page.Items)
         {
-            var tagsHtml = string.Join("", n.Tags.Select(t => $"<span class=\"badge\">{E(t)}</span>"));
+            var tagsHtml = string.Join("", n.Tags.Select(static t => $"<span class=\"badge\">{E(t)}</span>"));
             sb.Append($"<tr><td>{E(n.Type)}</td><td><a href=\"/api/v1/missions/{missionId}/nodes/{n.Id}\">{E(n.SemanticKey)}</a></td><td>{tagsHtml}</td><td>{n.Revision}</td><td><code>{E(n.Properties.GetRawText())}</code></td></tr>");
         }
         sb.Append("</tbody></table>");
@@ -413,7 +413,7 @@ public static class SemanticHtmlRenderer
 
     public static IResult RenderNode(NodeDto n)
     {
-        var tagsHtml = string.Join("", n.Tags.Select(t => $"<span class=\"badge\">{E(t)}</span>"));
+        var tagsHtml = string.Join("", n.Tags.Select(static t => $"<span class=\"badge\">{E(t)}</span>"));
         var body = $"""
             <dl>
               <dt>Mission</dt><dd><a href="/api/v1/missions/{n.MissionId}"><code>{n.MissionId}</code></a></dd>
@@ -441,7 +441,7 @@ public static class SemanticHtmlRenderer
         sb.Append("<table><thead><tr><th>Author</th><th>Time (UTC)</th><th>Tags</th><th>Body</th></tr></thead><tbody>");
         foreach (var m in poll.Items)
         {
-            var tagsHtml = string.Join("", m.Tags.Select(t => $"<span class=\"badge\">{E(t)}</span>"));
+            var tagsHtml = string.Join("", m.Tags.Select(static t => $"<span class=\"badge\">{E(t)}</span>"));
             sb.Append($"<tr><td><a href=\"/api/v1/agents/{m.AuthorId}\"><code>{m.AuthorId}</code></a></td><td>{E(m.CreatedAt.ToString("O"))}</td><td>{tagsHtml}</td><td><a href=\"/api/v1/missions/{missionId}/messages/{m.Id}\">{E(m.Body)}</a></td></tr>");
         }
         sb.Append("</tbody></table>");

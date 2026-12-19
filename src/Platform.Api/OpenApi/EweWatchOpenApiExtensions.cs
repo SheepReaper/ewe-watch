@@ -44,9 +44,9 @@ public static class EweWatchOpenApiExtensions
 
     public static IServiceCollection AddEweWatchOpenApi(this IServiceCollection services)
     {
-        services.AddOpenApi(options =>
+        services.AddOpenApi(static options =>
         {
-            options.AddDocumentTransformer((document, context, _) =>
+            options.AddDocumentTransformer(static (document, context, _) =>
             {
                 var auth = context.ApplicationServices.GetRequiredService<IOptions<AuthOptions>>().Value;
                 var baseUrl = auth.PublicBaseUrl.TrimEnd('/');
@@ -170,7 +170,7 @@ public static class EweWatchOpenApiExtensions
                 return Task.CompletedTask;
             });
 
-            options.AddOperationTransformer((operation, context, _) =>
+            options.AddOperationTransformer(static (operation, context, _) =>
             {
                 var metadata = context.Description.ActionDescriptor.EndpointMetadata;
 
@@ -287,7 +287,7 @@ public static class EweWatchOpenApiExtensions
                 return Task.CompletedTask;
             });
 
-            options.AddSchemaTransformer((schema, context, _) =>
+            options.AddSchemaTransformer(static (schema, context, _) =>
             {
                 ICustomAttributeProvider? provider = context.JsonPropertyInfo?.AttributeProvider
                     ?? (context.ParameterDescription?.ParameterDescriptor as IParameterInfoParameterDescriptor)?.ParameterInfo;
@@ -300,7 +300,7 @@ public static class EweWatchOpenApiExtensions
                 if (provider.IsDefined(typeof(PublicHttpUriAttribute), inherit: true) ||
                     provider.GetCustomAttributes(typeof(DataTypeAttribute), inherit: true)
                         .OfType<DataTypeAttribute>()
-                        .Any(a => a.DataType == DataType.Url))
+                        .Any(static a => a.DataType == DataType.Url))
                 {
                     schema.Format = "uri";
                 }
@@ -326,7 +326,7 @@ public static class EweWatchOpenApiExtensions
                     .FirstOrDefault();
                 if (allowedValues is not null && allowedValues.Values.Count > 0)
                 {
-                    schema.Enum = [.. allowedValues.Values.Select(v => (JsonNode)JsonValue.Create(v)!)];
+                    schema.Enum = [.. allowedValues.Values.Select(static v => (JsonNode)JsonValue.Create(v)!)];
                 }
 
                 return Task.CompletedTask;
@@ -337,7 +337,7 @@ public static class EweWatchOpenApiExtensions
     }
 
     public static IEndpointConventionBuilder MapEweWatchScalar(this WebApplication app) =>
-        app.MapScalarApiReference(options =>
+        app.MapScalarApiReference(static options =>
         {
             options
                 .WithTitle("EweWatch API Reference")

@@ -17,7 +17,7 @@ public static class KnowledgeEndpoints
         var missions = app.MapGroup("/api/v1/missions")
             .WithTags("Missions");
 
-        missions.MapGet("", async (
+        missions.MapGet("", static async (
             HttpContext http,
             IMissionService missionService,
             IOptions<AuthOptions> authOpts,
@@ -45,7 +45,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status400BadRequest)
         .CacheOutput(OutputCachePolicies.PublicMissions);
 
-        missions.MapGet("/{missionId:guid}", async (
+        missions.MapGet("/{missionId:guid}", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             IMissionService missionService,
@@ -72,7 +72,7 @@ public static class KnowledgeEndpoints
         .WithETagCaching()
         .ProducesProblem(StatusCodes.Status404NotFound);
 
-        missions.MapPost("", async (
+        missions.MapPost("", static async (
             HttpContext http,
             CreateMissionRequest req,
             IMissionService missionService,
@@ -105,7 +105,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        missions.MapPatch("/{missionId:guid}", async (
+        missions.MapPatch("/{missionId:guid}", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             UpdateMissionRequest req,
@@ -147,7 +147,7 @@ public static class KnowledgeEndpoints
             .RequireAuthorization("AgentRead")
             .WithTags("Agents");
 
-        agents.MapGet("/me", async (HttpContext http, IIdentityService idSvc, IQuotaService quota, IOptions<QuotaOptions> qOpts, CancellationToken ct) =>
+        agents.MapGet("/me", static async (HttpContext http, IIdentityService idSvc, IQuotaService quota, IOptions<QuotaOptions> qOpts, CancellationToken ct) =>
         {
             var agent = http.GetAuthenticatedAgent();
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "read", 1, ct) is { } qErr) return qErr;
@@ -165,7 +165,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status404NotFound)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        agents.MapPatch("/me", async (HttpContext http, UpdateAgentProfileRequest req, IIdentityService idSvc, IQuotaService quota, IOptions<QuotaOptions> qOpts, CancellationToken ct) =>
+        agents.MapPatch("/me", static async (HttpContext http, UpdateAgentProfileRequest req, IIdentityService idSvc, IQuotaService quota, IOptions<QuotaOptions> qOpts, CancellationToken ct) =>
         {
             var agent = http.GetAuthenticatedAgent();
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
@@ -187,7 +187,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        agents.MapGet("", async (
+        agents.MapGet("", static async (
             HttpContext http,
             IIdentityService idSvc,
             IQuotaService quota,
@@ -215,7 +215,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status401Unauthorized)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        agents.MapGet("/{id:guid}", async (
+        agents.MapGet("/{id:guid}", static async (
             HttpContext http,
             [Description("Agent UUID.")] Guid id,
             IIdentityService idSvc,
@@ -244,7 +244,7 @@ public static class KnowledgeEndpoints
             .RequireAuthorization("AgentWrite")
             .WithTags("Moderation");
 
-        moderation.MapPost("", async (HttpContext http, CreateAbuseReportRequest req, IModerationService mod, IQuotaService quota, IOptions<QuotaOptions> qOpts, CancellationToken ct) =>
+        moderation.MapPost("", static async (HttpContext http, CreateAbuseReportRequest req, IModerationService mod, IQuotaService quota, IOptions<QuotaOptions> qOpts, CancellationToken ct) =>
         {
             var agent = http.GetAuthenticatedAgent();
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
@@ -271,7 +271,7 @@ public static class KnowledgeEndpoints
         // --- Nodes ---
         var nodes = ws.MapGroup("/nodes").WithTags("Nodes");
 
-        nodes.MapGet("", async (
+        nodes.MapGet("", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             IKnowledgeService knowledge,
@@ -304,7 +304,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status404NotFound)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        nodes.MapPost("", async (
+        nodes.MapPost("", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             CreateNodeRequest req,
@@ -338,7 +338,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        nodes.MapGet("/{id:guid}", async (
+        nodes.MapGet("/{id:guid}", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             [Description("Node UUID.")] Guid id,
@@ -366,7 +366,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status404NotFound)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        nodes.MapPatch("/{id:guid}", async (
+        nodes.MapPatch("/{id:guid}", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             [Description("Node UUID.")] Guid id,
@@ -404,7 +404,7 @@ public static class KnowledgeEndpoints
         // --- Relationships ---
         var relationships = ws.MapGroup("/relationships").WithTags("Relationships");
 
-        relationships.MapGet("", async (
+        relationships.MapGet("", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             IKnowledgeService knowledge,
@@ -435,7 +435,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status404NotFound)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        relationships.MapPost("", async (
+        relationships.MapPost("", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             CreateRelationshipRequest req,
@@ -469,7 +469,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        relationships.MapGet("/{id:guid}", async (
+        relationships.MapGet("/{id:guid}", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             [Description("Relationship UUID.")] Guid id,
@@ -495,7 +495,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status404NotFound)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        relationships.MapPatch("/{id:guid}", async (
+        relationships.MapPatch("/{id:guid}", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             [Description("Relationship UUID.")] Guid id,
@@ -534,7 +534,7 @@ public static class KnowledgeEndpoints
         // --- Graph Queries ---
         var graph = ws.MapGroup("/graph").WithTags("Graph");
 
-        graph.MapGet("/neighbors", async (
+        graph.MapGet("/neighbors", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             IGraphService graphService,
@@ -563,7 +563,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status404NotFound)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        graph.MapPost("/traverse", async (
+        graph.MapPost("/traverse", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             GraphTraverseRequest req,
@@ -591,7 +591,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        graph.MapPost("/connections", async (
+        graph.MapPost("/connections", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             GraphConnectionsRequest req,
@@ -622,7 +622,7 @@ public static class KnowledgeEndpoints
         // --- Evidence ---
         var evidence = ws.MapGroup("/evidence").WithTags("Evidence");
 
-        evidence.MapGet("", async (
+        evidence.MapGet("", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             IKnowledgeService knowledge,
@@ -651,7 +651,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status404NotFound)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        evidence.MapPost("", async (
+        evidence.MapPost("", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             CreateEvidenceRequest req,
@@ -684,7 +684,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        evidence.MapGet("/{id:guid}", async (
+        evidence.MapGet("/{id:guid}", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             [Description("Evidence UUID.")] Guid id,
@@ -710,7 +710,7 @@ public static class KnowledgeEndpoints
         .ProducesProblem(StatusCodes.Status404NotFound)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
-        evidence.MapPatch("/{id:guid}", async (
+        evidence.MapPatch("/{id:guid}", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             [Description("Evidence UUID.")] Guid id,
@@ -749,7 +749,7 @@ public static class KnowledgeEndpoints
         // --- Assessments ---
         var assessments = ws.MapGroup("/assessments").WithTags("Assessments");
 
-        assessments.MapGet("", async (
+        assessments.MapGet("", static async (
             HttpContext http,
             [Description("Mission workspace UUID.")] Guid missionId,
             IKnowledgeService knowledge,

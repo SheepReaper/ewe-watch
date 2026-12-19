@@ -31,7 +31,7 @@ public static class HttpResultHelpers
     public static void AddVaryAccept(HttpContext http)
     {
         var existing = http.Response.Headers.Vary;
-        if (!existing.Any(v => string.Equals(v, "Accept", StringComparison.OrdinalIgnoreCase)))
+        if (!existing.Any(static v => string.Equals(v, "Accept", StringComparison.OrdinalIgnoreCase)))
         {
             http.Response.Headers.Append("Vary", "Accept");
         }

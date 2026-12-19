@@ -19,8 +19,8 @@ public sealed class SchemaMigrator(NpgsqlDataSource dataSource)
     {
         var assembly = typeof(SchemaMigrator).Assembly;
         var names = assembly.GetManifestResourceNames()
-            .Where(n => n.StartsWith("Platform.Postgres.Sql.", StringComparison.Ordinal) && n.EndsWith(".sql", StringComparison.Ordinal))
-            .OrderBy(n => n, StringComparer.Ordinal)
+            .Where(static n => n.StartsWith("Platform.Postgres.Sql.", StringComparison.Ordinal) && n.EndsWith(".sql", StringComparison.Ordinal))
+            .OrderBy(static n => n, StringComparer.Ordinal)
             .ToArray();
 
         var list = new List<(int, string, string, string)>(names.Length);
@@ -71,7 +71,7 @@ public sealed class SchemaMigrator(NpgsqlDataSource dataSource)
                 "SELECT version AS Version, checksum AS Checksum FROM operations.schema_migrations ORDER BY version",
                 ct);
 #pragma warning restore DAP018
-            var applied = appliedRows.ToDictionary(r => r.Version, r => r.Checksum);
+            var applied = appliedRows.ToDictionary(static r => r.Version, static r => r.Checksum);
 
             var appliedCount = 0;
             foreach (var (version, name, sql, checksum) in migrations)

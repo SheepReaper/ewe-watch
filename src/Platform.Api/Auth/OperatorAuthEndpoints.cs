@@ -98,7 +98,7 @@ public static class OperatorAuthEndpoints
     {
         var adminAuth = app.MapGroup("/admin").ExcludeFromDescription();
 
-        adminAuth.MapGet("/login", async (
+        adminAuth.MapGet("/login", static async (
             HttpContext http,
             [FromServices] JwksCache jwksCache,
             [FromServices] OperatorSessionService sessions,
@@ -141,7 +141,7 @@ public static class OperatorAuthEndpoints
             return Results.Redirect(url);
         }).AllowAnonymous();
 
-        adminAuth.MapGet("/callback", async (
+        adminAuth.MapGet("/callback", static async (
             HttpContext http,
             [FromServices] JwksCache jwksCache,
             [FromServices] OperatorSessionService sessions,
@@ -240,7 +240,7 @@ public static class OperatorAuthEndpoints
             return Results.Redirect(returnUrl);
         }).AllowAnonymous();
 
-        adminAuth.MapPost("/logout", (HttpContext http) =>
+        adminAuth.MapPost("/logout", static (HttpContext http) =>
         {
             http.Response.Cookies.Delete(OperatorSessionService.CookieName, new CookieOptions { Path = "/admin" });
             return Results.Redirect("/");

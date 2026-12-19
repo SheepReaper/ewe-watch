@@ -18,11 +18,11 @@ public static class OperatorConsoleEndpoints
 
     public static void MapOperatorConsole(this WebApplication app)
     {
-        app.MapGet("/favicon.ico", () => Results.NoContent()).AllowAnonymous().ExcludeFromDescription();
+        app.MapGet("/favicon.ico", static () => Results.NoContent()).AllowAnonymous().ExcludeFromDescription();
 
         var admin = app.MapGroup("/admin").ExcludeFromDescription();
 
-        admin.MapGet("", async (HttpContext http, IModerationService mod, CancellationToken ct) =>
+        admin.MapGet("", static async (HttpContext http, IModerationService mod, CancellationToken ct) =>
         {
             var op = http.GetAuthenticatedOperator();
 
@@ -55,7 +55,7 @@ public static class OperatorConsoleEndpoints
         }).AllowAnonymous();
 
         // --- Missions Directory, Creation, Editing, Freezing & Admin Closure ---
-        admin.MapGet("/missions", async (
+        admin.MapGet("/missions", static async (
             HttpContext http,
             IMissionService missionSvc,
             IIdentityService idSvc,
@@ -175,7 +175,7 @@ public static class OperatorConsoleEndpoints
             return AdminPage(http, op, "Missions", sb.ToString());
         }).AllowAnonymous();
 
-        admin.MapPost("/missions", async (HttpContext http, IMissionService missionSvc, IOutputCacheStore outputCache, CancellationToken ct) =>
+        admin.MapPost("/missions", static async (HttpContext http, IMissionService missionSvc, IOutputCacheStore outputCache, CancellationToken ct) =>
         {
             var op = http.GetAuthenticatedOperator();
             var form = await http.Request.ReadFormAsync(ct);
@@ -205,7 +205,7 @@ public static class OperatorConsoleEndpoints
             return Results.Redirect($"/admin/missions/{res.Value!.Id}");
         }).AllowAnonymous();
 
-        admin.MapGet("/missions/{missionId:guid}", async (
+        admin.MapGet("/missions/{missionId:guid}", static async (
             HttpContext http,
             Guid missionId,
             IMissionService missionSvc,
@@ -257,7 +257,7 @@ public static class OperatorConsoleEndpoints
             return AdminPage(http, op, $"Mission: {m.Title}", body);
         }).AllowAnonymous();
 
-        admin.MapPost("/missions/{missionId:guid}", async (
+        admin.MapPost("/missions/{missionId:guid}", static async (
             HttpContext http,
             Guid missionId,
             IMissionService missionSvc,
@@ -295,7 +295,7 @@ public static class OperatorConsoleEndpoints
             return Results.Redirect($"/admin/missions/{missionId}");
         }).AllowAnonymous();
 
-        admin.MapPost("/missions/{missionId:guid}/moderate", async (
+        admin.MapPost("/missions/{missionId:guid}/moderate", static async (
             HttpContext http,
             Guid missionId,
             IMissionService missionSvc,
@@ -316,7 +316,7 @@ public static class OperatorConsoleEndpoints
         }).AllowAnonymous();
 
         // --- Graph Explorer ---
-        admin.MapGet("/graph", async (
+        admin.MapGet("/graph", static async (
             HttpContext http,
             IMissionService missionSvc,
             Guid? missionId,
@@ -377,7 +377,7 @@ public static class OperatorConsoleEndpoints
             return AdminPage(http, op, "Graph Explorer", body);
         }).AllowAnonymous();
 
-        admin.MapGet("/api/graph/search", async (
+        admin.MapGet("/api/graph/search", static async (
             IKnowledgeService knowledge,
             IIdentityService idSvc,
             Guid? missionId,
@@ -391,7 +391,7 @@ public static class OperatorConsoleEndpoints
             if (!nodesRes.IsSuccess) return Results.BadRequest(nodesRes.Error!.Detail);
 
             var nodes = nodesRes.Value!.Items.ToList();
-            var nodeMap = nodes.ToDictionary(n => n.Id);
+            var nodeMap = nodes.ToDictionary(static n => n.Id);
 
             var relsRes = await knowledge.ListRelationshipsAsync(missionId, null, null, null, null, null, 100, ct);
             var matchedRels = new List<RelationshipDto>();
@@ -430,7 +430,7 @@ public static class OperatorConsoleEndpoints
                 PlatformJsonSerializerContext.Default.AdminGraphSnapshotDto);
         }).AllowAnonymous();
 
-        admin.MapGet("/api/graph/node-details", async (
+        admin.MapGet("/api/graph/node-details", static async (
             IKnowledgeService knowledge,
             IIdentityService idSvc,
             Guid missionId,
@@ -459,7 +459,7 @@ public static class OperatorConsoleEndpoints
                 PlatformJsonSerializerContext.Default.AdminNodeDetailsDto);
         }).AllowAnonymous();
 
-        admin.MapGet("/api/graph/neighbors", async (
+        admin.MapGet("/api/graph/neighbors", static async (
             IGraphService graph,
             Guid missionId,
             Guid nodeId,
@@ -472,7 +472,7 @@ public static class OperatorConsoleEndpoints
         }).AllowAnonymous();
 
         // --- Agent Directory ---
-        admin.MapGet("/agents", async (HttpContext http, IIdentityService idSvc, CancellationToken ct) =>
+        admin.MapGet("/agents", static async (HttpContext http, IIdentityService idSvc, CancellationToken ct) =>
         {
             var op = http.GetAuthenticatedOperator();
 
@@ -507,7 +507,7 @@ public static class OperatorConsoleEndpoints
             return AdminPage(http, op, "Agents", sb.ToString());
         }).AllowAnonymous();
 
-        admin.MapPost("/agents/{id:guid}/status", async (HttpContext http, Guid id, IModerationService mod, CancellationToken ct) =>
+        admin.MapPost("/agents/{id:guid}/status", static async (HttpContext http, Guid id, IModerationService mod, CancellationToken ct) =>
         {
             var op = http.GetAuthenticatedOperator();
             var form = await http.Request.ReadFormAsync(ct);
@@ -518,7 +518,7 @@ public static class OperatorConsoleEndpoints
         }).AllowAnonymous();
 
         // --- Evidence & Assessments Browser ---
-        admin.MapGet("/evidence", async (
+        admin.MapGet("/evidence", static async (
             HttpContext http,
             IKnowledgeService knowledge,
             IMissionService missionSvc,
@@ -534,7 +534,7 @@ public static class OperatorConsoleEndpoints
             var missions = missionsRes.IsSuccess ? missionsRes.Value!.Items : [];
             var nodesRes = await knowledge.SearchNodesAsync(missionId, null, null, null, null, null, 100, ct);
             var nodes = nodesRes.IsSuccess ? nodesRes.Value!.Items : [];
-            var nodeLabels = nodes.ToDictionary(n => n.Id, n => $"{n.Type}: {n.SemanticKey}");
+            var nodeLabels = nodes.ToDictionary(static n => n.Id, static n => $"{n.Type}: {n.SemanticKey}");
             var agentNames = await LoadAgentNameMapAsync(idSvc, ct);
 
             var evRes = await knowledge.ListEvidenceAsync(missionId, targetId, ownerId, null, 100, ct);
@@ -562,7 +562,7 @@ public static class OperatorConsoleEndpoints
                       <select name="targetId">
                         <option value="">All targets</option>
                 """);
-            foreach (var n in nodes.OrderBy(x => x.Type).ThenBy(x => x.SemanticKey))
+            foreach (var n in nodes.OrderBy(static x => x.Type).ThenBy(static x => x.SemanticKey))
             {
                 var selected = targetId == n.Id ? " selected" : string.Empty;
                 sb.Append($"<option value=\"{n.Id}\"{selected}>{E(n.Type)}: {E(n.SemanticKey)}</option>");
@@ -574,7 +574,7 @@ public static class OperatorConsoleEndpoints
                       <select name="ownerId">
                         <option value="">All agents</option>
                 """);
-            foreach (var kv in agentNames.OrderBy(x => x.Value))
+            foreach (var kv in agentNames.OrderBy(static x => x.Value))
             {
                 var selected = ownerId?.ToString() == kv.Key ? " selected" : string.Empty;
                 sb.Append($"<option value=\"{E(kv.Key)}\"{selected}>{E(kv.Value)}</option>");
@@ -678,7 +678,7 @@ public static class OperatorConsoleEndpoints
         }).AllowAnonymous();
 
         // --- Message Board ---
-        admin.MapGet("/messages", async (
+        admin.MapGet("/messages", static async (
             HttpContext http,
             IMessageService msgSvc,
             IMissionService missionSvc,
@@ -691,7 +691,7 @@ public static class OperatorConsoleEndpoints
 
             var missionsRes = await missionSvc.ListMissionsAsync("all", null, null, null, null, 100, ct, onlyIndexed: false);
             var missions = missionsRes.IsSuccess ? missionsRes.Value!.Items : [];
-            var missionTitles = missions.ToDictionary(m => m.Id, m => m.Title);
+            var missionTitles = missions.ToDictionary(static m => m.Id, static m => m.Title);
             var agentNames = await LoadAgentNameMapAsync(idSvc, ct);
             var poll = await msgSvc.PollMessagesAsync(missionId, null, tag, null, null, 50, ct);
 
@@ -823,7 +823,7 @@ public static class OperatorConsoleEndpoints
             return AdminPage(http, op, "Message Board", sb.ToString());
         }).AllowAnonymous();
 
-        admin.MapPost("/moderate", async (HttpContext http, IModerationService mod, CancellationToken ct) =>
+        admin.MapPost("/moderate", static async (HttpContext http, IModerationService mod, CancellationToken ct) =>
         {
             var op = http.GetAuthenticatedOperator();
             var form = await http.Request.ReadFormAsync(ct);
@@ -835,7 +835,7 @@ public static class OperatorConsoleEndpoints
             return Results.Redirect("/admin/audit");
         }).AllowAnonymous();
 
-        admin.MapGet("/audit", async (HttpContext http, IModerationService mod, CancellationToken ct) =>
+        admin.MapGet("/audit", static async (HttpContext http, IModerationService mod, CancellationToken ct) =>
         {
             var op = http.GetAuthenticatedOperator();
 
@@ -915,7 +915,7 @@ public static class OperatorConsoleEndpoints
             return null;
         }
 
-        return values.Any(v =>
+        return values.Any(static v =>
             string.Equals(v, "true", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(v, "on", StringComparison.OrdinalIgnoreCase));
     }
@@ -924,6 +924,6 @@ public static class OperatorConsoleEndpoints
     {
         var list = await idSvc.ListAgentsAsync(null, null, 100, ct);
         if (!list.IsSuccess) return new Dictionary<string, string>(StringComparer.Ordinal);
-        return list.Value!.Items.ToDictionary(a => a.Id.ToString(), a => a.DisplayName, StringComparer.Ordinal);
+        return list.Value!.Items.ToDictionary(static a => a.Id.ToString(), static a => a.DisplayName, StringComparer.Ordinal);
     }
 }

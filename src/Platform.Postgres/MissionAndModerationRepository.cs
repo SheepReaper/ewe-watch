@@ -536,7 +536,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 ct
             });
 
-        var items = rows.Select(r => new AbuseReportDto(
+        var items = rows.Select(static r => new AbuseReportDto(
             r.Id,
             r.ReporterAgentId,
             r.TargetType,
@@ -723,7 +723,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 ct
             });
 
-        var items = rows.Select(r => new OperatorAuditDto(
+        var items = rows.Select(static r => new OperatorAuditDto(
             r.Id, r.OperatorId, r.Action, r.TargetType, r.TargetId, r.Reason, PostgresHelpers.ParseJson(r.Metadata), PostgresHelpers.ToUtcOffset(r.OccurredAt))).ToList();
 
         var hasMore = items.Count > take;

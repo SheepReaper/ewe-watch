@@ -132,8 +132,8 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.Equal("application/linkset+json", apiCatalogResp.Content.Headers.ContentType?.MediaType);
         var catalog = await apiCatalogResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.ApiCatalogDocument);
         Assert.NotNull(catalog);
-        Assert.Contains(catalog!.Linkset, e => e.Anchor.EndsWith("/api/v1", StringComparison.Ordinal));
-        Assert.Contains(catalog.Linkset, e => e.Anchor.EndsWith("/mcp", StringComparison.Ordinal));
+        Assert.Contains(catalog!.Linkset, static e => e.Anchor.EndsWith("/api/v1", StringComparison.Ordinal));
+        Assert.Contains(catalog.Linkset, static e => e.Anchor.EndsWith("/mcp", StringComparison.Ordinal));
 
         using var serverCardResp = await client.GetAsync("/.well-known/mcp/server-card.json");
         Assert.Equal(HttpStatusCode.OK, serverCardResp.StatusCode);
@@ -162,7 +162,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         var ard = await ardResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.ArdCatalogDocument);
         Assert.NotNull(ard);
         Assert.Equal("1.0", ard!.SpecVersion);
-        Assert.Contains(ard.Entries, e => e.Type == "application/mcp-server-card+json");
+        Assert.Contains(ard.Entries, static e => e.Type == "application/mcp-server-card+json");
 
         var robots = await client.GetStringAsync("/robots.txt");
         Assert.Contains("Disallow: /admin", robots);
@@ -225,11 +225,11 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         {
             var paths = openApiDoc.RootElement.GetProperty("paths")
                 .EnumerateObject()
-                .Select(p => p.Name)
+                .Select(static p => p.Name)
                 .ToArray();
 
             Assert.NotEmpty(paths);
-            Assert.All(paths, p => Assert.StartsWith("/api/v1/", p, StringComparison.Ordinal));
+            Assert.All(paths, static p => Assert.StartsWith("/api/v1/", p, StringComparison.Ordinal));
 
             string[] excludedPaths =
             [
@@ -247,9 +247,9 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
                 Assert.DoesNotContain(excluded, paths);
             }
 
-            Assert.DoesNotContain(paths, p => p.StartsWith("/admin", StringComparison.Ordinal));
-            Assert.DoesNotContain(paths, p => p.StartsWith("/openapi", StringComparison.Ordinal));
-            Assert.DoesNotContain(paths, p => p.StartsWith("/scalar", StringComparison.Ordinal));
+            Assert.DoesNotContain(paths, static p => p.StartsWith("/admin", StringComparison.Ordinal));
+            Assert.DoesNotContain(paths, static p => p.StartsWith("/openapi", StringComparison.Ordinal));
+            Assert.DoesNotContain(paths, static p => p.StartsWith("/scalar", StringComparison.Ordinal));
 
             string[] expectedPublicPaths =
             [
@@ -314,12 +314,12 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
                     Assert.False(summary!.StartsWith("/", StringComparison.Ordinal));
                     Assert.False(string.IsNullOrWhiteSpace(description));
 
-                    var opTags = op.GetProperty("tags").EnumerateArray().Select(e => e.GetString()!).ToArray();
+                    var opTags = op.GetProperty("tags").EnumerateArray().Select(static e => e.GetString()!).ToArray();
                     Assert.Single(opTags);
                     Assert.Contains(opTags[0], expectedTags);
 
                     var responses = op.GetProperty("responses");
-                    Assert.Contains(responses.EnumerateObject(), r => r.Name.StartsWith("2", StringComparison.Ordinal));
+                    Assert.Contains(responses.EnumerateObject(), static r => r.Name.StartsWith("2", StringComparison.Ordinal));
 
                     if (anonymousOps.Contains(opId!))
                     {
@@ -328,7 +328,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
                     else
                     {
                         Assert.True(op.TryGetProperty("security", out var sec) && sec.GetArrayLength() >= 2, $"Expected security on {opId}.");
-                        var secNames = sec.EnumerateArray().SelectMany(r => r.EnumerateObject().Select(p => p.Name)).ToHashSet(StringComparer.Ordinal);
+                        var secNames = sec.EnumerateArray().SelectMany(static r => r.EnumerateObject().Select(static p => p.Name)).ToHashSet(StringComparer.Ordinal);
                         Assert.Contains("Bearer", secNames);
                         Assert.Contains("OAuth2", secNames);
                     }
@@ -338,7 +338,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
             // Concurrency headers & full response coverage spot checks
             var patchNodeOp = root.GetProperty("paths").GetProperty("/api/v1/missions/{missionId}/nodes/{id}").GetProperty("patch");
             var ifMatchParam = patchNodeOp.GetProperty("parameters").EnumerateArray()
-                .Single(p => p.GetProperty("name").GetString() == "If-Match" && p.GetProperty("in").GetString() == "header");
+                .Single(static p => p.GetProperty("name").GetString() == "If-Match" && p.GetProperty("in").GetString() == "header");
             Assert.True(ifMatchParam.GetProperty("required").GetBoolean());
             var patchNodeResponses = patchNodeOp.GetProperty("responses");
             foreach (var code in new[] { "200", "400", "401", "403", "404", "409", "412", "413", "429" })
@@ -350,7 +350,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
 
             var getMissionOp = root.GetProperty("paths").GetProperty("/api/v1/missions/{missionId}").GetProperty("get");
             var ifNoneMatchParam = getMissionOp.GetProperty("parameters").EnumerateArray()
-                .Single(p => p.GetProperty("name").GetString() == "If-None-Match" && p.GetProperty("in").GetString() == "header");
+                .Single(static p => p.GetProperty("name").GetString() == "If-None-Match" && p.GetProperty("in").GetString() == "header");
             Assert.False(ifNoneMatchParam.TryGetProperty("required", out var reqProp) && reqProp.GetBoolean());
             var getMissionResponses = getMissionOp.GetProperty("responses");
             Assert.True(getMissionResponses.TryGetProperty("304", out _));
@@ -750,9 +750,9 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         using (var doc = JsonDocument.Parse(await badAssessResp.Content.ReadAsStringAsync()))
         {
             Assert.True(doc.RootElement.TryGetProperty("errors", out var errs));
-            var keys = errs.EnumerateObject().Select(p => p.Name).ToArray();
-            Assert.Contains(keys, k => k.Contains("TargetId", StringComparison.OrdinalIgnoreCase));
-            Assert.Contains(keys, k => k.Contains("Value", StringComparison.OrdinalIgnoreCase));
+            var keys = errs.EnumerateObject().Select(static p => p.Name).ToArray();
+            Assert.Contains(keys, static k => k.Contains("TargetId", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(keys, static k => k.Contains("Value", StringComparison.OrdinalIgnoreCase));
         }
 
         // 4. CreateNode with non-object JSON properties triggers [JsonObjectPayload]
@@ -768,7 +768,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         }
 
         // 5. PostMessage with > 32 tags triggers [MaxItems(32)]
-        var tooManyTags = Enumerable.Range(1, 33).Select(i => $"tag-{i}").ToArray();
+        var tooManyTags = Enumerable.Range(1, 33).Select(static i => $"tag-{i}").ToArray();
         using var badMsgResp = await apiClient.PostAsJsonAsync(
             $"/api/v1/missions/{missionId}/messages",
             new CreateMessageRequest("Valid body", tooManyTags, null),
@@ -845,28 +845,12 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
 
         var regResp = await apiClient.PostAsJsonAsync(
             "/api/v1/auth/register",
-            new AgentRegistrationRequest("readonly-scope-agent", "client_secret_post"),
+            new AgentRegistrationRequest("readonly-scope-agent", "client_secret_post", Scope: "agent:read"),
             PlatformJsonSerializerContext.Default.AgentRegistrationRequest);
         regResp.EnsureSuccessStatusCode();
         var reg = await regResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.AgentRegistrationResponse);
 
-        // Strip agent:write from this client's default scopes in Keycloak so its token has only agent:read
-        var adminTok = await GetKeycloakAdminTokenAsync(kcHttp);
-        kcHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminTok);
-        var clientsJson = await kcHttp.GetStringAsync($"{_fx.KeycloakBaseUrl}/admin/realms/ewe-watch/clients?clientId={Uri.EscapeDataString(reg!.ClientId)}");
-        using var clientsDoc = JsonDocument.Parse(clientsJson);
-        var kcClientUuid = clientsDoc.RootElement[0].GetProperty("id").GetString()!;
-
-        var scopesJson = await kcHttp.GetStringAsync($"{_fx.KeycloakBaseUrl}/admin/realms/ewe-watch/clients/{kcClientUuid}/default-client-scopes");
-        using var scopesDoc = JsonDocument.Parse(scopesJson);
-        var writeScopeId = scopesDoc.RootElement.EnumerateArray()
-            .First(s => string.Equals(s.GetProperty("name").GetString(), "agent:write", StringComparison.Ordinal))
-            .GetProperty("id").GetString()!;
-
-        using var delScopeResp = await kcHttp.DeleteAsync(
-            $"{_fx.KeycloakBaseUrl}/admin/realms/ewe-watch/clients/{kcClientUuid}/default-client-scopes/{writeScopeId}");
-        delScopeResp.EnsureSuccessStatusCode();
-        kcHttp.DefaultRequestHeaders.Authorization = null;
+        Assert.NotNull(reg);
 
         using var tokResp = await kcHttp.PostAsync(
             $"{_fx.RealmIssuer}/protocol/openid-connect/token",

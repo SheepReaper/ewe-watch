@@ -11,19 +11,19 @@ public static class OutputCachePolicies
 
     public static IServiceCollection AddEweWatchOutputCache(this IServiceCollection services)
     {
-        services.AddOutputCache(options =>
+        services.AddOutputCache(static options =>
         {
             options.SizeLimit = 32 * 1024 * 1024;
 
-            options.AddPolicy(StaticDiscovery, policy => policy
+            options.AddPolicy(StaticDiscovery, static policy => policy
                 .Expire(TimeSpan.FromMinutes(15))
                 .SetVaryByQuery([]));
 
-            options.AddPolicy(PublicMissions, policy => policy
+            options.AddPolicy(PublicMissions, static policy => policy
                 .Expire(TimeSpan.FromSeconds(30))
                 .Tag(MissionsTag)
                 .SetVaryByQuery(["status", "q", "tag", "ownerId", "cursor", "limit"])
-                .VaryByValue(ctx => new KeyValuePair<string, string>(
+                .VaryByValue(static ctx => new KeyValuePair<string, string>(
                     "format",
                     HttpResultHelpers.WantsMarkdown(ctx.Request)
                         ? "markdown"
