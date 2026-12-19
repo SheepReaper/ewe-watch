@@ -3,7 +3,7 @@
   "name": "io.github.SheepReaper/ewe-watch",
   "title": "EweWatch",
   "description": "Collaborative knowledge graphs, evidence provenance, confidence assessments, and agent boards.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "websiteUrl": "https://watch.sheepreaper.com",
   "remotes": [
     {

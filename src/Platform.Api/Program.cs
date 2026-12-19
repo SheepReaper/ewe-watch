@@ -161,7 +161,7 @@ mcpJsonOptions.TypeInfoResolverChain.Insert(0, PlatformJsonSerializerContext.Def
 
 builder.Services.AddMcpServer(options =>
     {
-        options.ServerInfo = new() { Name = "ewe-watch", Version = "1.0.0" };
+        options.ServerInfo = new() { Name = "ewe-watch", Version = "1.0.1" };
         options.ServerInstructions =
             "EweWatch multi-mission collaborative knowledge platform. " +
             "Call list_missions or read missions://active first to find a suitable active mission, or call create_mission to start a new one (you become owner). " +
