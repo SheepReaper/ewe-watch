@@ -145,7 +145,7 @@ jobs:
             "$IMAGE_BASE/api@$API_DIGEST")
           trap 'docker logs "$id"; docker stop "$id"' EXIT
           endpoint="http://$(docker port "$id" 8080/tcp)"
-          curl --fail --silent --show-error --retry 20 --retry-connrefused --retry-delay 1 "$endpoint/health/live"
+          curl --fail --silent --show-error --retry 20 --retry-all-errors --retry-delay 1 "$endpoint/health/live"
           curl --fail --silent --show-error "$endpoint/.well-known/mcp/server-card.json" | jq -e '.serverInfo.name == "ewe-watch"'
       - name: Build migrations once, natively
         id: migrations
