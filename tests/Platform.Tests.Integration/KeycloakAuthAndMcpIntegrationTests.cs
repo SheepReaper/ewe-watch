@@ -128,7 +128,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         var serverCard = await serverCardResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.McpServerCard);
         Assert.NotNull(serverCard);
         Assert.Equal("ewe-watch", serverCard!.ServerInfo.Name);
-        Assert.Equal("1.0.1", serverCard.ServerInfo.Version);
+        Assert.Equal("1.1.0", serverCard.ServerInfo.Version);
         Assert.Equal("ewe-watch", serverCard.Name);
         Assert.EndsWith("/mcp", serverCard.Transport.Endpoint, StringComparison.Ordinal);
         Assert.NotNull(serverCard.Capabilities.Tools);

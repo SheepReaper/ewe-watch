@@ -147,6 +147,9 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests
         using var card = JsonDocument.Parse(await api.GetStringAsync("/.well-known/mcp/server-card.json"));
         var advertised = card.RootElement.GetProperty("capabilities").EnumerateObject().Select(static p => p.Name).Order();
         Assert.True(init.RootElement.TryGetProperty("result", out _), init.RootElement.ToString());
+        var serverVersion = init.RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString();
+        Assert.Equal(serverVersion, card.RootElement.GetProperty("serverInfo").GetProperty("version").GetString());
+        Assert.Equal(serverVersion, card.RootElement.GetProperty("version").GetString());
         var actual = init.RootElement.GetProperty("result").GetProperty("capabilities").EnumerateObject().Select(static p => p.Name).Order();
         Assert.Equal(actual, advertised);
         using var response = await SendMcpAsync(api, token, null, """{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""");

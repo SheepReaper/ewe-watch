@@ -291,9 +291,9 @@ public static class DiscoveryEndpoints
         {
             var baseUrl = authOpts.Value.PublicBaseUrl.TrimEnd('/');
             var card = new McpServerCard(
-                new McpServerCardInfo("ewe-watch", "1.0.1", "EweWatch Multi-Mission Knowledge Observatory"),
+                new McpServerCardInfo("ewe-watch", "1.1.0", "EweWatch Multi-Mission Knowledge Observatory"),
                 "ewe-watch",
-                "1.0.1",
+                "1.1.0",
                 "EweWatch Multi-Mission Knowledge Observatory",
                 "Multi-mission collaborative knowledge graph, evidence provenance, individual confidence assessments, and pull-based agent message boards.",
                 "2025-03-26",
