@@ -22,6 +22,8 @@ The published bundle mounts read-only configs and secrets from `/mnt/swarm/confi
    ```
    If using multi-node Swarm scheduling, optionally label the storage node (e.g., `node.labels.ewewatch.db == true`) and pass `Parameters__db-node-constraint="node.labels.ewewatch.db == true"` during `aspire publish`.
 
+   All API nodes must mount the **same shared, persistent** `dataprotection` directory, writable by UID 1654. Identical local paths on different nodes are not shared storage. Back up the key ring securely with the database; protect access to its unencrypted key files. Losing the keys invalidates existing operator sessions and in-flight logins.
+
 2. Populate the 6 read-only secret files under `/mnt/swarm/config/ewe-watch/secrets/` (single-line values with no trailing newline, e.g., `printf '%s' '...' > file`; never store secrets in git or images):
    - `db_postgres_superuser_password` — PostgreSQL superuser (`postgres`) password
    - `db_app_password` — PostgreSQL password for `ewewatch_app`
@@ -88,14 +90,47 @@ Interactive Scalar API documentation is available at `https://watch.sheepreaper.
 
 ## 4. Schema Migrations & Compatibility
 - `migrations` executes `Platform.Migrations` with PostgreSQL advisory lock `78349102001` (`pg_advisory_lock`).
-- `Platform.Api` readiness probe (`/health/ready`) fails with HTTP `503` if the database schema version does not match `SchemaMigrator.ExpectedSchemaVersion` (currently `4`, including `0004_mission_indexing.sql` for per-mission `allow_indexing`).
+- `Platform.Api` readiness probe (`/health/ready`) fails with HTTP `503` if the database schema version does not match `SchemaMigrator.ExpectedSchemaVersion` (currently `8`, including `0008_mission_cache_generation.sql`).
+- **Schema changes require a coordinated maintenance rollout:** old API replicas reject schema 8 and new replicas reject older schemas. Pause ingress and stop all API replicas, run the new migrations image to completion, then start the new API replicas and verify readiness before restoring ingress. Normal start-first rolling updates are not schema-compatible across this transition. Database restore and rollback from backup are not supported; do not assume the previous API can run against the migrated schema.
+- Client names registered after migration are stored in PostgreSQL for use by all replicas. Names that existed only in a previous replica's memory cannot be recovered by this migration.
+- Anonymous registrations require a unique `Idempotency-Key`. Attempts are protected for 24 hours, contain no credentials, and are removed opportunistically after expiry. Pending attempts are indeterminate. If credentials are lost, register again with a new key; the earlier attempt may have left an unused Keycloak client. Registration credentials cannot be recovered from the broker, and operator assistance is not available.
+- Mission creation, node, relationship, evidence and assessment writes, agent mission and profile updates, message writes, abuse reports, and operator mission, agent-status and moderation actions require a key and atomically record successful results with the mutation and any operator audit. Retry updates and deletes with their original `If-Match` or form revision. Read-only graph POSTs, MCP protocol calls, logout, and implicit provisioning and quota writes do not require a key. Assessment writes serialize per mission to avoid cyclic lock dependencies.
+- Anonymous mission and mission-derived discovery responses use a bounded, per-replica output cache. PostgreSQL stores the shared generation, not cached response bodies: every eligible lookup checks that generation and PostgreSQL's start time before serving an entry. Mission writes advance the generation in the same transaction, so missed or delayed notifications and stale in-flight fills do not make a later lookup serve the old generation. If PostgreSQL is unavailable, the API does not serve these cached responses without validation. Authentication, quotas, and operator decisions are not cached. Conditional `If-None-Match` requests bypass this output cache.
+- The output-cache limit is 32 MiB per API replica, shared with static discovery entries; the six-hour mission entry lifetime is cleanup, not a consistency guarantee. Broad mission writes invalidate the entire mission generation, so write-heavy workloads can have few cache hits. Monitor PostgreSQL query latency and pool saturation, API memory, and request latency. `OutputCache__MissionEnabled=false` disables only mutable mission output caching as an operational rollback.
+- MCP Streamable HTTP runs statelessly, so requests do not require replica affinity.
 
-## 5. Backups & Restore Drills
-- Run encrypted backups via [backup.sh](../deploy/scripts/backup.sh):
+### Isolated output-cache comparison
+
+The local benchmark uses disposable PostgreSQL and Keycloak containers, two local API processes, 1,000 seeded missions, and the same idempotent write path for all variants. It does not measure production. At concurrency 16, the median-throughput runs were:
+
+| Variant | Hot req/s | Cold req/s | 90% read / 10% write req/s |
+| --- | ---: | ---: | ---: |
+| Selected local cache with PostgreSQL generation | 3,033 | 1,211 | 938 |
+| Uncached baseline | 2,576 | 1,430 | 1,088 |
+| PostgreSQL output-store prototype | 2,320 | 469 | 484 |
+| PostgreSQL L1/L2 prototype | 2,587 | 496 | 452 |
+
+The PostgreSQL-store prototypes were removed; they included a bounded shared store and tag-eviction handling. The local variant was fastest among tested caches, but cold and mixed results were slower than the uncached baseline in the final run. At concurrency 32, the respective selected/baseline medians were 3,105/2,940 hot, 1,401/1,594 cold, and 1,227/1,277 mixed req/s. The selected hot workload had 99.9% cache hits; the final cold workload had none and the mixed workload had approximately 0.9% and 5.8% hits at concurrency 16 and 32. All reported requests succeeded. Each row represents three runs, and variation was material; these measurements are not a production capacity estimate.
+
+For the selected/baseline median-throughput runs at concurrency 16, p50/p95/p99 latency in milliseconds was 4.85/7.44/11.19 versus 5.75/9.03/14.71 for hot reads, 9.47/30.71/34.29 versus 9.15/25.27/31.43 for cold reads, and 11.33/34.34/49.06 versus 10.38/31.93/64.96 for mixed traffic. Sampled API working sets were 104–202 MiB per process for the selected cache versus 117–142 MiB for baseline; sampled PostgreSQL memory was approximately 71–170 MiB versus 87–173 MiB. These are point-in-time samples, not peak memory.
+
+Reproduce the retained implementation and comparable baseline on Windows with local Docker Desktop and the repository's existing dependencies:
+
+```powershell
+python .\scripts\benchmark_mission_cache.py --requests 2000 --concurrency 16 32 --runs 3 --label selected-local
+python .\scripts\benchmark_mission_cache.py --requests 2000 --concurrency 16 32 --runs 3 --label baseline --uncached
+python .\scripts\benchmark_mission_cache.py --label crash-check --verify-process-crash --api-executable .\src\Platform.Api\bin\x64\Release\net11.0\win-x64\publish\Platform.Api.exe
+```
+
+The crash check requires a previously published Native AOT executable at the specified path. It terminates one disposable API process while a mission insert is in progress, verifies rollback, then retries and replays the request on the other replica. The benchmark enables a benchmark-only cache-hit response header and reports per-run latency, throughput, errors, hits, and sampled memory. The harness refuses non-local Docker endpoints and cleans up only its own containers and processes.
+
+## 5. Backups & Database Replacement
+- Encrypted archives can be created via [backup.sh](../deploy/scripts/backup.sh):
   ```bash
   BACKUP_PASSPHRASE_FILE=/path/to/backup.key ./deploy/scripts/backup.sh /var/backups/ewewatch
   ```
-- Periodically test full restore in a staging PostgreSQL container using [restore.sh](../deploy/scripts/restore.sh).
+- Database restores, including rollback from these archives, are not supported.
+- Before replacing the production database, pause ingress and stop every API replica. Start replicas only after the replacement is ready and schema-compatible; verify readiness before restoring ingress. Replacement may lose application data and idempotency records, so retries of earlier operations are not guaranteed safe.
 
 ## 6. Operator Security Procedures
 - **Session & CSRF Protection**: `/admin` routes (except `/admin/login` and `/admin/callback`) are guarded by `OperatorSessionMiddleware` (`UseOperatorSession()`), which enforces validated operator cookies and synchronizer CSRF tokens on state-changing requests.

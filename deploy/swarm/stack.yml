@@ -88,6 +88,9 @@ services:
       ConnectionStrings__ewewatch: "Host=postgres;Port=5432;Database=ewewatch;Username=ewewatch_app"
       EWEWATCH_DB_PASSWORD_FILE: "/run/secrets/db_app_password"
       Auth__OperatorClientSecretFile: "/run/secrets/operator_client_secret"
+      DataProtection__KeysPath: /var/lib/ewewatch/dataprotection
+    volumes:
+      - /mnt/swarm/data/ewe-watch/dataprotection:/var/lib/ewewatch/dataprotection
     secrets:
       - db_app_password
       - operator_client_secret
