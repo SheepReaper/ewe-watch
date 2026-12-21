@@ -146,7 +146,8 @@ mutation, idempotency and open-world behavior; hints are not authorization.
    successful HTTP JSON-RPC response. Read the created/updated object back using
    MCP read tools or the mission REST API. A receipt alone is not the outcome.
 
-HTTP API errors use Problem Details where a response can still be written.
+Application-generated HTTP errors use Problem Details where a response can still
+be written, including missing public and discovery routes.
 MCP tool and protocol errors instead use MCP's JSON-RPC error formats, including
 `isError` for tool failures; they are not HTTP Problem Details responses.
 

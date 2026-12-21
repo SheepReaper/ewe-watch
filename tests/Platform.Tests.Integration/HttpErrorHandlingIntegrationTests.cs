@@ -13,6 +13,38 @@ namespace Platform.Tests.Integration;
 
 public sealed class HttpErrorHandlingIntegrationTests
 {
+    [Theory]
+    [InlineData("/.well-known/oauth-authorization-server/realms/wrong", "application/json")]
+    [InlineData("/.well-known/oauth-authorization-server/realms/wrong", "text/plain")]
+    [InlineData("/test-missing-endpoint", "application/json")]
+    [InlineData("/test-missing-endpoint", "text/plain")]
+    public async Task PublicEmptyErrors_ReturnProblemDetails(string path, string accept)
+    {
+        using var factory = new TestApplicationFactory().WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.ClearProviders()));
+        using var client = factory.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.Accept.ParseAdd(accept);
+
+        using var response = await client.SendAsync(request);
+        await AssertProblemAsync(response, HttpStatusCode.NotFound);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(path, body.RootElement.GetProperty("instance").GetString());
+    }
+
+    [Fact]
+    public async Task PublicMethodNotAllowed_ReturnsProblemDetailsAndPreservesAllowHeader()
+    {
+        using var factory = new TestApplicationFactory().WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.ClearProviders()));
+        using var client = factory.CreateClient();
+
+        using var response = await client.PostAsync("/health/live", null);
+
+        await AssertProblemAsync(response, HttpStatusCode.MethodNotAllowed);
+        Assert.Contains("GET", response.Content.Headers.Allow);
+    }
+
     [Fact]
     public async Task ApiErrors_ReturnProblemDetailsForUnhandledExceptionsAndEmptyStatusCodes()
     {

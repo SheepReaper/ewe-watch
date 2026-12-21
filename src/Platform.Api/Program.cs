@@ -221,11 +221,7 @@ public partial class Program
         var problemDetails = app.Services.GetRequiredService<IProblemDetailsService>();
 
         app.UseExceptionHandler();
-        app.UseWhen(
-            ctx => ctx.Request.Path.StartsWithSegments("/api") ||
-                   ctx.Request.Path.StartsWithSegments("/admin/api") ||
-                   ctx.Request.Path.StartsWithSegments("/mcp"),
-            branch => branch.UseStatusCodePages());
+        app.UseStatusCodePages();
 
         // Streamable HTTP requires rejecting cross-origin browser requests at the MCP endpoint.
         var mcpOrigin = new Uri(app.Services.GetRequiredService<IOptions<AuthOptions>>().Value.PublicBaseUrl);
