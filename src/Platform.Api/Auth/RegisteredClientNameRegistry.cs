@@ -1,33 +1,18 @@
-using System.Collections.Concurrent;
+using Npgsql;
 
 namespace Platform.Api.Auth;
 
-/// <summary>
-/// Tracks self-registered client_id -> client_name mappings from the RFC 7591 broker
-/// so newly minted client_credentials agents receive a human-readable initial displayName
-/// even when Keycloak only emits the client_id UUID in JWT claims.
-/// </summary>
-public sealed class RegisteredClientNameRegistry
+public sealed class RegisteredClientNameRegistry(NpgsqlDataSource dataSource)
 {
-    private readonly ConcurrentDictionary<string, string> _names = new(StringComparer.Ordinal);
-
-    public void Register(string clientId, string clientName)
+    public async Task<string?> FindAsync(string issuer, string? clientId, CancellationToken ct)
     {
-        if (!string.IsNullOrWhiteSpace(clientId) && !string.IsNullOrWhiteSpace(clientName))
-        {
-            _names[clientId.Trim()] = clientName.Trim();
-        }
-    }
+        if (string.IsNullOrWhiteSpace(clientId)) return null;
 
-    public bool TryGetClientName(string? clientId, out string? clientName)
-    {
-        if (!string.IsNullOrWhiteSpace(clientId) && _names.TryGetValue(clientId.Trim(), out var found))
-        {
-            clientName = found;
-            return true;
-        }
-
-        clientName = null;
-        return false;
+        await using var cmd = dataSource.CreateCommand("""
+            SELECT client_name FROM identity.registered_client_names WHERE issuer = $1 AND client_id = $2
+            """);
+        cmd.Parameters.AddWithValue(issuer);
+        cmd.Parameters.AddWithValue(clientId.Trim());
+        return (string?)await cmd.ExecuteScalarAsync(ct);
     }
 }

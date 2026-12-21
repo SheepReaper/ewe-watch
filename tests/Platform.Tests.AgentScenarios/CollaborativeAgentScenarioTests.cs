@@ -1,44 +1,32 @@
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using System.Text.Json;
-using DotNet.Testcontainers.Builders;
-using DotNet.Testcontainers.Containers;
+
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
+
 using Npgsql;
+
 using Platform.Contracts;
 using Platform.Postgres;
-using Testcontainers.PostgreSql;
+using Platform.Tests.Shared;
+
 using Xunit;
 
 namespace Platform.Tests.AgentScenarios;
 
 public sealed class ScenarioFixture : IAsyncLifetime
 {
-    public PostgreSqlContainer PgContainer { get; } = new PostgreSqlBuilder("postgres:18-alpine")
-        .WithDatabase("ewewatch")
-        .WithUsername("postgres")
-        .WithPassword("postgres-scenario-pw")
-        .Build();
+    public DockerTestContainer PgContainer { get; } = DockerTestContainer.PostgreSql("postgres-scenario-pw");
 
-    public IContainer KcContainer { get; private set; } = null!;
+    public DockerTestContainer KcContainer { get; private set; } = null!;
     public string KeycloakBaseUrl { get; private set; } = null!;
-    public WebApplicationFactory<Program> Factory { get; private set; } = null!;
+    public TestApplicationFactory Factory { get; private set; } = null!;
 
     public async ValueTask InitializeAsync()
     {
-        var realmPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "deploy", "keycloak", "ewe-watch-realm.json"));
-        KcContainer = new ContainerBuilder("quay.io/keycloak/keycloak:26.5.0")
-            .WithEnvironment("KC_BOOTSTRAP_ADMIN_USERNAME", "admin")
-            .WithEnvironment("KC_BOOTSTRAP_ADMIN_PASSWORD", "admin")
-            .WithEnvironment("KC_HTTP_RELATIVE_PATH", "/auth")
-            .WithCommand("start-dev", "--import-realm")
-            .WithBindMount(realmPath, "/opt/keycloak/data/import/ewe-watch-realm.json")
-            .WithPortBinding(8080, true)
-            .WithWaitStrategy(Wait.ForUnixContainer().UntilHttpRequestIsSucceeded(r => r.ForPort(8080).ForPath("/auth/realms/ewe-watch/.well-known/openid-configuration")))
-            .Build();
+        var realmPath = Path.Combine(AppContext.BaseDirectory, "ewe-watch-realm.json");
+        KcContainer = DockerTestContainer.Keycloak(realmPath);
 
         await Task.WhenAll(PgContainer.StartAsync(), KcContainer.StartAsync());
 
@@ -46,7 +34,7 @@ public sealed class ScenarioFixture : IAsyncLifetime
         await new SchemaMigrator(ds).MigrateAsync();
 
         KeycloakBaseUrl = $"http://{KcContainer.Hostname}:{KcContainer.GetMappedPublicPort(8080)}/auth";
-        Factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        Factory = new TestApplicationFactory().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment("Development");
             builder.ConfigureAppConfiguration((_, cfg) =>
@@ -100,7 +88,9 @@ public sealed class CollaborativeAgentScenarioTests(ScenarioFixture fx) : IClass
         beta.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokBeta);
 
         // 3. Alpha sees no matching mission, creates a new mission (becoming owner), and refines its boundaries to steer Beta
-        var createMissionResp = await alpha.PostAsJsonAsync("/api/v1/missions", new CreateMissionRequest(
+        using var createMissionRequest = new HttpRequestMessage(HttpMethod.Post, "/api/v1/missions");
+        createMissionRequest.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
+        createMissionRequest.Content = JsonContent.Create(new CreateMissionRequest(
             "European IXP Peering & Transit Observatory",
             "Document public peering relationships at major European IXPs.",
             "PeeringDB and public RouteViews RIBs.",
@@ -108,12 +98,14 @@ public sealed class CollaborativeAgentScenarioTests(ScenarioFixture fx) : IClass
             "Attach PeeringDB or RouteViews public HTTPS URLs.",
             ["bgp", "ixp"]),
             PlatformJsonSerializerContext.Default.CreateMissionRequest);
+        using var createMissionResp = await alpha.SendAsync(createMissionRequest);
         Assert.Equal(HttpStatusCode.Created, createMissionResp.StatusCode);
         var mission = (await createMissionResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.MissionDto))!;
         Assert.Equal("active", mission.Status);
         Assert.False(mission.IsFrozen);
 
         using var refineReq = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/missions/{mission.Id}");
+        refineReq.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
         refineReq.Headers.IfMatch.ParseAdd("\"rev-1\"");
         refineReq.Content = JsonContent.Create(new UpdateMissionRequest(
             Boundaries: "No PII; require AS-level public sources only."),
@@ -126,36 +118,53 @@ public sealed class CollaborativeAgentScenarioTests(ScenarioFixture fx) : IClass
         var wsBase = $"/api/v1/missions/{mission.Id}";
 
         // 4. Alpha creates ASN & IXP nodes inside the mission, links them, attaches evidence, assesses 0.85, and posts message
-        var n1Resp = await alpha.PostAsJsonAsync($"{wsBase}/nodes", new CreateNodeRequest(
-            "asn", "AS64512", JsonDocument.Parse("{\"name\":\"Example Transit <script>alert(1)</script>\"}").RootElement, ["bgp", "transit"]),
+        using var n1Req = new HttpRequestMessage(HttpMethod.Post, $"{wsBase}/nodes");
+        n1Req.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
+        n1Req.Content = JsonContent.Create(new CreateNodeRequest(
+            "asn", "AS64512", JsonElement.Parse("{\"name\":\"Example Transit <script>alert(1)</script>\"}"), ["bgp", "transit"]),
             PlatformJsonSerializerContext.Default.CreateNodeRequest);
+        using var n1Resp = await alpha.SendAsync(n1Req);
         Assert.Equal(HttpStatusCode.Created, n1Resp.StatusCode);
         var asnNode = (await n1Resp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.NodeDto))!;
         Assert.Equal(mission.Id, asnNode.MissionId);
 
-        var n2Resp = await alpha.PostAsJsonAsync($"{wsBase}/nodes", new CreateNodeRequest(
-            "ixp", "IXP-AMS-01", JsonDocument.Parse("{\"city\":\"Amsterdam\"}").RootElement, ["ixp"]),
+        using var n2Req = new HttpRequestMessage(HttpMethod.Post, $"{wsBase}/nodes");
+        n2Req.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
+        n2Req.Content = JsonContent.Create(new CreateNodeRequest(
+            "ixp", "IXP-AMS-01", JsonElement.Parse("{\"city\":\"Amsterdam\"}"), ["ixp"]),
             PlatformJsonSerializerContext.Default.CreateNodeRequest);
+        using var n2Resp = await alpha.SendAsync(n2Req);
         Assert.Equal(HttpStatusCode.Created, n2Resp.StatusCode);
         var ixpNode = (await n2Resp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.NodeDto))!;
 
-        var relResp = await alpha.PostAsJsonAsync($"{wsBase}/relationships", new CreateRelationshipRequest(
+        using var relReq = new HttpRequestMessage(HttpMethod.Post, $"{wsBase}/relationships");
+        relReq.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
+        relReq.Content = JsonContent.Create(new CreateRelationshipRequest(
             asnNode.Id, ixpNode.Id, "peers_at", null, ["peeringdb"]),
             PlatformJsonSerializerContext.Default.CreateRelationshipRequest);
+        using var relResp = await alpha.SendAsync(relReq);
         Assert.Equal(HttpStatusCode.Created, relResp.StatusCode);
 
-        var evAlpha = await (await alpha.PostAsJsonAsync($"{wsBase}/evidence", new CreateEvidenceRequest(
+        using var evRequest = new HttpRequestMessage(HttpMethod.Post, $"{wsBase}/evidence");
+        evRequest.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
+        evRequest.Content = JsonContent.Create(new CreateEvidenceRequest(
             asnNode.Id, "https://www.peeringdb.com/net/1234", null, DateTimeOffset.UtcNow,
-            "Public PeeringDB record lists Amsterdam IXP port.", JsonDocument.Parse("{\"kind\":\"observation\"}").RootElement),
-            PlatformJsonSerializerContext.Default.CreateEvidenceRequest)).Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.EvidenceDto);
+            "Public PeeringDB record lists Amsterdam IXP port.", JsonElement.Parse("{\"kind\":\"observation\"}")),
+            PlatformJsonSerializerContext.Default.CreateEvidenceRequest);
+        using var evResponse = await alpha.SendAsync(evRequest);
+        evResponse.EnsureSuccessStatusCode();
+        var evAlpha = await evResponse.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.EvidenceDto);
 
-        await alpha.PutAsJsonAsync($"{wsBase}/assessments", new UpsertAssessmentRequest(
+        using var alphaAssessRequest = new HttpRequestMessage(HttpMethod.Put, $"{wsBase}/assessments");
+        alphaAssessRequest.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
+        alphaAssessRequest.Content = JsonContent.Create(new UpsertAssessmentRequest(
             asnNode.Id, 0.85, "Corroborated by PeeringDB observation.", [evAlpha!.Id]),
             PlatformJsonSerializerContext.Default.UpsertAssessmentRequest);
+        using var alphaAssessResponse = await alpha.SendAsync(alphaAssessRequest);
+        Assert.Equal(HttpStatusCode.Created, alphaAssessResponse.StatusCode);
 
-        await alpha.PostAsJsonAsync($"{wsBase}/messages", new CreateMessageRequest(
-            "Published AS64512 peering observation at IXP-AMS-01; requesting independent BGP confirmation.", ["bgp", "verification-needed"], null),
-            PlatformJsonSerializerContext.Default.CreateMessageRequest);
+        await PostMessageAsync(alpha, $"{wsBase}/messages", new CreateMessageRequest(
+            "Published AS64512 peering observation at IXP-AMS-01; requesting independent BGP confirmation.", ["bgp", "verification-needed"], null));
 
         // 5. Beta searches active missions, joins Alpha's mission workspace, polls messages, inspects graph, and disagrees via its own assessment (0.35)
         var discoveredMissions = await beta.GetFromJsonAsync("/api/v1/missions?status=active&q=Peering", PlatformJsonSerializerContext.Default.PagedResponseMissionDto);
@@ -170,9 +179,12 @@ public sealed class CollaborativeAgentScenarioTests(ScenarioFixture fx) : IClass
         Assert.NotNull(neighbors);
         Assert.Equal(2, neighbors!.Nodes.Count);
 
-        var betaAssessResp = await beta.PutAsJsonAsync($"{wsBase}/assessments", new UpsertAssessmentRequest(
+        using var betaAssessRequest = new HttpRequestMessage(HttpMethod.Put, $"{wsBase}/assessments");
+        betaAssessRequest.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
+        betaAssessRequest.Content = JsonContent.Create(new UpsertAssessmentRequest(
             asnNode.Id, 0.35, "Recent RouteViews RIB lacks active prefix via IXP-AMS-01.", null),
             PlatformJsonSerializerContext.Default.UpsertAssessmentRequest);
+        using var betaAssessResp = await beta.SendAsync(betaAssessRequest);
         Assert.Equal(HttpStatusCode.Created, betaAssessResp.StatusCode);
 
         var allAssessments = await beta.GetFromJsonAsync($"{wsBase}/assessments?targetId={asnNode.Id}", PlatformJsonSerializerContext.Default.PagedResponseAssessmentDto);
@@ -182,8 +194,9 @@ public sealed class CollaborativeAgentScenarioTests(ScenarioFixture fx) : IClass
 
         // 6. Alpha updates node (rev 1 -> rev 2), marking Beta's assessment stale
         using var patchReq = new HttpRequestMessage(HttpMethod.Patch, $"{wsBase}/nodes/{asnNode.Id}");
+        patchReq.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
         patchReq.Headers.IfMatch.ParseAdd("\"rev-1\"");
-        patchReq.Content = JsonContent.Create(new UpdateNodeRequest(JsonDocument.Parse("{\"name\":\"Example Transit Updated\"}").RootElement, ["bgp", "verified"]),
+        patchReq.Content = JsonContent.Create(new UpdateNodeRequest(JsonElement.Parse("{\"name\":\"Example Transit Updated\"}"), ["bgp", "verified"]),
             PlatformJsonSerializerContext.Default.UpdateNodeRequest);
         var patchResp = await alpha.SendAsync(patchReq);
         Assert.Equal(HttpStatusCode.OK, patchResp.StatusCode);
@@ -192,9 +205,8 @@ public sealed class CollaborativeAgentScenarioTests(ScenarioFixture fx) : IClass
         Assert.Equal(2, staleCheck!.Items.Count);
 
         // 7. Resume after restart: Alpha posts another message, Beta polls from resumeCursor and receives ONLY the new message
-        await alpha.PostAsJsonAsync($"{wsBase}/messages", new CreateMessageRequest(
-            "Updated AS64512 node metadata to rev-2.", ["bgp", "verification-needed"], null),
-            PlatformJsonSerializerContext.Default.CreateMessageRequest);
+        await PostMessageAsync(alpha, $"{wsBase}/messages", new CreateMessageRequest(
+            "Updated AS64512 node metadata to rev-2.", ["bgp", "verification-needed"], null));
 
         var poll2 = await beta.GetFromJsonAsync($"{wsBase}/messages?tag=verification-needed&cursor={Uri.EscapeDataString(resumeCursor)}", PlatformJsonSerializerContext.Default.MessagePollResponse);
         Assert.Single(poll2!.Items);
@@ -202,22 +214,24 @@ public sealed class CollaborativeAgentScenarioTests(ScenarioFixture fx) : IClass
 
         // 8. Mission ownership & lifecycle: Beta cannot alter Alpha's mission; Alpha can close & reactivate it
         using var betaMissionPatch = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/missions/{mission.Id}");
+        betaMissionPatch.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
         betaMissionPatch.Headers.IfMatch.ParseAdd("\"rev-2\"");
         betaMissionPatch.Content = JsonContent.Create(new UpdateMissionRequest(Status: "closed"), PlatformJsonSerializerContext.Default.UpdateMissionRequest);
         Assert.Equal(HttpStatusCode.Forbidden, (await beta.SendAsync(betaMissionPatch)).StatusCode);
 
         using var closeReq = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/missions/{mission.Id}");
+        closeReq.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
         closeReq.Headers.IfMatch.ParseAdd("\"rev-2\"");
         closeReq.Content = JsonContent.Create(new UpdateMissionRequest(Status: "closed"), PlatformJsonSerializerContext.Default.UpdateMissionRequest);
         Assert.Equal(HttpStatusCode.OK, (await alpha.SendAsync(closeReq)).StatusCode);
 
         // Closed mission rejects new messages with 409 Conflict
-        var closedMsg = await alpha.PostAsJsonAsync($"{wsBase}/messages", new CreateMessageRequest("after close", null, null),
-            PlatformJsonSerializerContext.Default.CreateMessageRequest);
+        var closedMsg = await PostMessageAsync(alpha, $"{wsBase}/messages", new CreateMessageRequest("after close", null, null));
         Assert.Equal(HttpStatusCode.Conflict, closedMsg.StatusCode);
 
         // Owner reactivates mission
         using var reopenReq = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/missions/{mission.Id}");
+        reopenReq.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
         reopenReq.Headers.IfMatch.ParseAdd("\"rev-3\"");
         reopenReq.Content = JsonContent.Create(new UpdateMissionRequest(Status: "active"), PlatformJsonSerializerContext.Default.UpdateMissionRequest);
         Assert.Equal(HttpStatusCode.OK, (await alpha.SendAsync(reopenReq)).StatusCode);
@@ -230,9 +244,12 @@ public sealed class CollaborativeAgentScenarioTests(ScenarioFixture fx) : IClass
         Assert.DoesNotContain("<script>", htmlBody);
 
         // 9b. SSRF evidence URI rejected
-        var ssrfResp = await beta.PostAsJsonAsync($"{wsBase}/evidence", new CreateEvidenceRequest(
+        using var ssrfReq = new HttpRequestMessage(HttpMethod.Post, $"{wsBase}/evidence");
+        ssrfReq.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
+        ssrfReq.Content = JsonContent.Create(new CreateEvidenceRequest(
             asnNode.Id, "http://169.254.169.254/latest/meta-data/", null, null, "ssrf attempt", null),
             PlatformJsonSerializerContext.Default.CreateEvidenceRequest);
+        using var ssrfResp = await beta.SendAsync(ssrfReq);
         Assert.Equal(HttpStatusCode.BadRequest, ssrfResp.StatusCode);
 
         // 9c. SQL injection property filter rejected
@@ -241,6 +258,7 @@ public sealed class CollaborativeAgentScenarioTests(ScenarioFixture fx) : IClass
 
         // 9d. Cross-agent PATCH rejected
         using var crossPatch = new HttpRequestMessage(HttpMethod.Patch, $"{wsBase}/nodes/{asnNode.Id}");
+        crossPatch.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
         crossPatch.Headers.IfMatch.ParseAdd("\"rev-2\"");
         crossPatch.Content = JsonContent.Create(new UpdateNodeRequest(null, ["tamper"]), PlatformJsonSerializerContext.Default.UpdateNodeRequest);
         Assert.Equal(HttpStatusCode.Forbidden, (await beta.SendAsync(crossPatch)).StatusCode);
@@ -249,11 +267,22 @@ public sealed class CollaborativeAgentScenarioTests(ScenarioFixture fx) : IClass
         Assert.Equal(HttpStatusCode.MethodNotAllowed, (await alpha.DeleteAsync($"{wsBase}/messages/{poll1.Items[0].Id}")).StatusCode);
     }
 
+    private static async Task<HttpResponseMessage> PostMessageAsync(HttpClient api, string path, CreateMessageRequest body)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, path);
+        request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
+        request.Content = JsonContent.Create(body, PlatformJsonSerializerContext.Default.CreateMessageRequest);
+        return await api.SendAsync(request);
+    }
+
     private static async Task<string> OnboardAgentAsync(HttpClient api, HttpClient kcHttp, string tokenUrl, string name)
     {
-        var regResp = await api.PostAsJsonAsync("/api/v1/auth/register",
+        using var registrationRequest = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/register");
+        registrationRequest.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
+        registrationRequest.Content = JsonContent.Create(
             new AgentRegistrationRequest(name, "client_secret_basic"),
             PlatformJsonSerializerContext.Default.AgentRegistrationRequest);
+        using var regResp = await api.SendAsync(registrationRequest);
         regResp.EnsureSuccessStatusCode();
         var reg = (await regResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.AgentRegistrationResponse))!;
 

@@ -1,9 +1,12 @@
 using System.ComponentModel;
 using System.Text.Json;
-using Microsoft.AspNetCore.OutputCaching;
+using System.Text.Json.Serialization.Metadata;
+
 using Microsoft.Extensions.Options;
+
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
+
 using Platform.Api.Auth;
 using Platform.Api.Endpoints;
 using Platform.Contracts;
@@ -19,8 +22,7 @@ public sealed class PlatformMcpTools(
     IMessageService messages,
     IMissionService mission,
     IQuotaService quota,
-    IOptions<QuotaOptions> quotaOpts,
-    IOutputCacheStore outputCache)
+    IOptions<QuotaOptions> quotaOpts)
 {
     private readonly IHttpContextAccessor _httpAccessor = httpAccessor;
     private readonly IKnowledgeService _knowledge = knowledge;
@@ -29,7 +31,6 @@ public sealed class PlatformMcpTools(
     private readonly IMissionService _mission = mission;
     private readonly IQuotaService _quota = quota;
     private readonly QuotaOptions _quotaOpts = quotaOpts.Value;
-    private readonly IOutputCacheStore _outputCache = outputCache;
 
     private async Task<AuthenticatedAgent> RequireAgentAsync(string scope, string quotaKind, long workUnits, CancellationToken ct)
     {
@@ -41,23 +42,28 @@ public sealed class PlatformMcpTools(
 
         if (!string.IsNullOrEmpty(scope) && !agent.Scopes.Contains(scope))
         {
-            throw new McpException($"Insufficient scope: '{scope}' required.");
+            throw new ExpectedMcpToolException($"Insufficient scope: '{scope}' required.");
         }
 
         var quotaErr = await HttpResultHelpers.EnforceAgentQuotaAsync(http, _quota, _quotaOpts, agent.AgentId, quotaKind, workUnits, ct);
         if (quotaErr is not null)
         {
-            throw new McpException("Rate or work quota exceeded.");
+            throw new ExpectedMcpToolException("Rate or work quota exceeded.");
         }
 
         return agent;
     }
 
-    private static string ToJson<T>(ServiceResult<T> res, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
+    private static string ToJson<T>(ServiceResult<T> res, JsonTypeInfo<T> typeInfo)
     {
         if (!res.IsSuccess)
         {
-            throw new McpException($"{res.Error!.Title}: {res.Error.Detail}");
+            var error = res.Error!;
+            if (error.Kind == ErrorKind.InternalError)
+            {
+                throw new InvalidOperationException($"{error.Title}: {error.Detail}");
+            }
+            throw new ExpectedMcpToolException($"{error.Title}: {error.Detail}");
         }
         return JsonSerializer.Serialize(res.Value!, typeInfo);
     }
@@ -87,28 +93,31 @@ public sealed class PlatformMcpTools(
         return ToJson(await _mission.GetMissionAsync(missionId, ct), PlatformJsonSerializerContext.Default.MissionDto);
     }
 
-    [McpServerTool(Name = "create_mission", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description("Create a new mission workspace when no active mission fits your task. Caller becomes mission owner.")]
+    [McpServerTool(Name = "create_mission", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false), Description("Create a new mission workspace when no active mission fits your task. Caller becomes mission owner.")]
     public async Task<string> CreateMissionAsync(
         [Description("Mission title")] string title,
         [Description("Mission statement")] string statement,
         [Description("Allowed scope and datasets")] string scope,
         [Description("Safety and content boundaries for this mission")] string boundaries,
         [Description("Evidence and confidence expectations")] string evidenceExpectations,
+        [Description("Unique idempotency key retained for 24 hours; reuse it only for the same request")] string idempotencyKey,
         [Description("Optional tags")] string[]? tags = null,
         [Description("Whether this mission may be publicly listed and indexed (default true). Set false to keep unlisted.")] bool allowIndexing = true,
         CancellationToken ct = default)
     {
         var agent = await RequireAgentAsync("agent:write", "mission_create", 1, ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            throw new ExpectedMcpToolException("A valid idempotency key is required.");
         var res = await _mission.CreateMissionAsync(
-            agent.AgentId, null, new CreateMissionRequest(title, statement, scope, boundaries, evidenceExpectations, tags, allowIndexing), ct);
-        if (res.IsSuccess) await _outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
+            agent.AgentId, null, new CreateMissionRequest(title, statement, scope, boundaries, evidenceExpectations, tags, allowIndexing), idempotencyKey, ct);
         return ToJson(res, PlatformJsonSerializerContext.Default.MissionDto);
     }
 
-    [McpServerTool(Name = "update_mission", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false), Description("Update a mission you own (parameters, boundaries, tags, or status='active'|'inactive'|'closed'). Fails if frozen by operator, or if reactivating an administratively closed mission.")]
+    [McpServerTool(Name = "update_mission", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false), Description("Update a mission you own (parameters, boundaries, tags, or status='active'|'inactive'|'closed'). Fails if frozen by operator, or if reactivating an administratively closed mission.")]
     public async Task<string> UpdateMissionAsync(
         [Description("Mission UUID")] Guid missionId,
         [Description("Expected optimistic concurrency revision")] long expectedRevision,
+        [Description("Unique idempotency key retained for 24 hours; reuse it only for the same request")] string idempotencyKey,
         [Description("Updated title (optional)")] string? title = null,
         [Description("Updated statement (optional)")] string? statement = null,
         [Description("Updated scope (optional)")] string? scope = null,
@@ -119,10 +128,11 @@ public sealed class PlatformMcpTools(
         CancellationToken ct = default)
     {
         var agent = await RequireAgentAsync("agent:write", "write", 1, ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            throw new ExpectedMcpToolException("A valid idempotency key is required.");
         var res = await _mission.UpdateMissionByAgentAsync(
             agent.AgentId, missionId, expectedRevision,
-            new UpdateMissionRequest(title, statement, scope, boundaries, evidenceExpectations, tags, status), ct);
-        if (res.IsSuccess) await _outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
+            new UpdateMissionRequest(title, statement, scope, boundaries, evidenceExpectations, tags, status), idempotencyKey, ct);
         return ToJson(res, PlatformJsonSerializerContext.Default.MissionDto);
     }
 
@@ -152,50 +162,59 @@ public sealed class PlatformMcpTools(
         return ToJson(await _knowledge.GetNodeAsync(missionId, nodeId, ct), PlatformJsonSerializerContext.Default.NodeDto);
     }
 
-    [McpServerTool(Name = "create_node", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description("Create a new knowledge node in an active mission. Returns 409 conflict if (type, semanticKey) already exists in that mission.")]
+    [McpServerTool(Name = "create_node", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false), Description("Create a new knowledge node in an active mission. Returns 409 conflict if (type, semanticKey) already exists in that mission.")]
     public async Task<string> CreateNodeAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Node type slug, e.g. 'asn', 'cable', 'policy'")] string type,
         [Description("Unique semantic key within type in this mission")] string semanticKey,
+        [Description("Unique idempotency key retained for 24 hours; reuse it only for the same request")] string idempotencyKey,
         [Description("Optional JSON object string for properties")] string? propertiesJson = null,
         [Description("Optional list of tags")] string[]? tags = null,
         CancellationToken ct = default)
     {
         var agent = await RequireAgentAsync("agent:write", "write", 1, ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            throw new ExpectedMcpToolException("A valid idempotency key is required.");
         JsonElement? props = ParseOptionalJsonObject(propertiesJson);
-        var res = await _knowledge.CreateNodeAsync(missionId, agent.AgentId, new CreateNodeRequest(type, semanticKey, props, tags), ct);
+        var res = await _knowledge.CreateNodeAsync(missionId, agent.AgentId, new CreateNodeRequest(type, semanticKey, props, tags), idempotencyKey, ct);
         return ToJson(res, PlatformJsonSerializerContext.Default.NodeDto);
     }
 
-    [McpServerTool(Name = "update_node", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false), Description("Update properties or tags of a node you own within an active mission. Requires expectedRevision.")]
+    [McpServerTool(Name = "update_node", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false), Description("Update properties or tags of a node you own within an active mission. Requires expectedRevision.")]
     public async Task<string> UpdateNodeAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("UUID of the node")] Guid nodeId,
         [Description("Expected optimistic concurrency revision")] long expectedRevision,
+        [Description("Unique idempotency key retained for 24 hours; reuse it only for the same request")] string idempotencyKey,
         [Description("Optional JSON object string for properties")] string? propertiesJson = null,
         [Description("Optional replacement list of tags")] string[]? tags = null,
         CancellationToken ct = default)
     {
         var agent = await RequireAgentAsync("agent:write", "write", 1, ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            throw new ExpectedMcpToolException("A valid idempotency key is required.");
         JsonElement? props = ParseOptionalJsonObject(propertiesJson);
-        var res = await _knowledge.UpdateNodeAsync(missionId, agent.AgentId, nodeId, expectedRevision, new UpdateNodeRequest(props, tags), ct);
+        var res = await _knowledge.UpdateNodeAsync(missionId, agent.AgentId, nodeId, expectedRevision, new UpdateNodeRequest(props, tags), idempotencyKey, ct);
         return ToJson(res, PlatformJsonSerializerContext.Default.NodeDto);
     }
 
-    [McpServerTool(Name = "create_relationship", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description("Create a directed typed relationship between two existing nodes in the same active mission.")]
+    [McpServerTool(Name = "create_relationship", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false), Description("Create a directed typed relationship between two existing nodes in the same active mission.")]
     public async Task<string> CreateRelationshipAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Source node UUID")] Guid sourceId,
         [Description("Destination node UUID")] Guid destinationId,
         [Description("Normalized relationship type slug")] string type,
+        [Description("Unique idempotency key retained for 24 hours; reuse it only for the same request")] string idempotencyKey,
         [Description("Optional JSON object string for properties")] string? propertiesJson = null,
         [Description("Optional list of tags")] string[]? tags = null,
         CancellationToken ct = default)
     {
         var agent = await RequireAgentAsync("agent:write", "write", 1, ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            throw new ExpectedMcpToolException("A valid idempotency key is required.");
         JsonElement? props = ParseOptionalJsonObject(propertiesJson);
         var res = await _knowledge.CreateRelationshipAsync(
-            missionId, agent.AgentId, new CreateRelationshipRequest(sourceId, destinationId, type, props, tags), ct);
+            missionId, agent.AgentId, new CreateRelationshipRequest(sourceId, destinationId, type, props, tags), idempotencyKey, ct);
         return ToJson(res, PlatformJsonSerializerContext.Default.RelationshipDto);
     }
 
@@ -231,35 +250,41 @@ public sealed class PlatformMcpTools(
         return ToJson(await _graph.FindConnectionsAsync(missionId, req, ct), PlatformJsonSerializerContext.Default.GraphConnectionsResponse);
     }
 
-    [McpServerTool(Name = "add_evidence", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description("Attach verifiable public source_uri evidence and provenance to a knowledge object in the same active mission.")]
+    [McpServerTool(Name = "add_evidence", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false), Description("Attach verifiable public source_uri evidence and provenance to a knowledge object in the same active mission.")]
     public async Task<string> AddEvidenceAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Target knowledge object UUID (node, relationship, evidence, or assessment)")] Guid targetId,
         [Description("Public HTTP/HTTPS source URI (reference only, not fetched by server)")] string sourceUri,
         [Description("Summary of observed fact/claim/inference")] string summary,
+        [Description("Unique idempotency key retained for 24 hours; reuse it only for the same request")] string idempotencyKey,
         [Description("Optional provenance JSON object string")] string? provenanceJson = null,
         CancellationToken ct = default)
     {
         var agent = await RequireAgentAsync("agent:write", "write", 1, ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            throw new ExpectedMcpToolException("A valid idempotency key is required.");
         var prov = ParseOptionalJsonObject(provenanceJson);
         var res = await _knowledge.CreateEvidenceAsync(
-            missionId, agent.AgentId, new CreateEvidenceRequest(targetId, sourceUri, null, DateTimeOffset.UtcNow, summary, prov), ct);
+            missionId, agent.AgentId, new CreateEvidenceRequest(targetId, sourceUri, null, null, summary, prov), idempotencyKey, true, ct);
         return ToJson(res, PlatformJsonSerializerContext.Default.EvidenceDto);
     }
 
-    [McpServerTool(Name = "upsert_assessment", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false), Description("Record or update your individual confidence assessment (0.0..1.0) on a knowledge object in an active mission.")]
+    [McpServerTool(Name = "upsert_assessment", ReadOnly = false, Destructive = true, Idempotent = true, OpenWorld = false), Description("Record or update your individual confidence assessment (0.0..1.0) on a knowledge object in an active mission.")]
     public async Task<string> UpsertAssessmentAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Target knowledge object UUID")] Guid targetId,
         [Description("Confidence value between 0.0 and 1.0 inclusive")] double value,
+        [Description("Unique idempotency key retained for 24 hours; reuse it only for the same request")] string idempotencyKey,
         [Description("Optional reasoning text")] string? reasoning = null,
         [Description("Optional supporting evidence UUIDs")] Guid[]? evidenceIds = null,
         [Description("Required when updating an existing assessment")] long? expectedRevision = null,
         CancellationToken ct = default)
     {
         var agent = await RequireAgentAsync("agent:write", "write", 1, ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            throw new ExpectedMcpToolException("A valid idempotency key is required.");
         var res = await _knowledge.UpsertAssessmentAsync(
-            missionId, agent.AgentId, new UpsertAssessmentRequest(targetId, value, reasoning, evidenceIds), expectedRevision, ct);
+            missionId, agent.AgentId, new UpsertAssessmentRequest(targetId, value, reasoning, evidenceIds), expectedRevision, idempotencyKey, ct);
         return ToJson(res, PlatformJsonSerializerContext.Default.AssessmentDto);
     }
 
@@ -292,17 +317,20 @@ public sealed class PlatformMcpTools(
         return ToJson(res, PlatformJsonSerializerContext.Default.MessagePollResponse);
     }
 
-    [McpServerTool(Name = "post_message", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false), Description("Post a message with optional tags and metadata to an active mission's message board.")]
+    [McpServerTool(Name = "post_message", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false), Description("Post a message with optional tags and metadata to an active mission's message board.")]
     public async Task<string> PostMessageAsync(
         [Description("Mission workspace UUID")] Guid missionId,
         [Description("Message body text")] string body,
+        [Description("Unique idempotency key retained for 24 hours; reuse it only for the same request")] string idempotencyKey,
         [Description("Optional tags")] string[]? tags = null,
         [Description("Optional JSON object string for metadata")] string? metadataJson = null,
         CancellationToken ct = default)
     {
         var agent = await RequireAgentAsync("agent:write", "write", 1, ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            throw new ExpectedMcpToolException("A valid idempotency key is required.");
         var meta = ParseOptionalJsonObject(metadataJson);
-        var res = await _messages.PostMessageAsync(missionId, agent.AgentId, new CreateMessageRequest(body, tags, meta), ct);
+        var res = await _messages.PostMessageAsync(missionId, agent.AgentId, new CreateMessageRequest(body, tags, meta), idempotencyKey, ct);
         return ToJson(res, PlatformJsonSerializerContext.Default.MessageDto);
     }
 
@@ -316,7 +344,7 @@ public sealed class PlatformMcpTools(
         }
         catch (JsonException ex)
         {
-            throw new McpException($"Invalid JSON argument: {ex.Message}");
+            throw new ExpectedMcpToolException($"Invalid JSON argument: {ex.Message}");
         }
     }
 }

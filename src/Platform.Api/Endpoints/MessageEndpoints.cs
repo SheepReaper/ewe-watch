@@ -1,5 +1,7 @@
 using System.ComponentModel;
+
 using Microsoft.Extensions.Options;
+
 using Platform.Api.Auth;
 using Platform.Api.Html;
 using Platform.Api.OpenApi;
@@ -65,7 +67,11 @@ public static class MessageEndpoints
             var agent = http.GetAuthenticatedAgent();
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
-            var res = await messages.PostMessageAsync(missionId, agent.AgentId, req, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await messages.PostMessageAsync(missionId, agent.AgentId, req, key, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
 
             var msg = res.Value!;
@@ -76,7 +82,8 @@ public static class MessageEndpoints
         .RequireAuthorization("AgentWrite")
         .WithName("PostMessage")
         .WithSummary("Post message")
-        .WithDescription("Posts a coordination message to the mission message board.")
+        .WithDescription("Posts a coordination message. Matching Idempotency-Key retries replay the original result for 24 hours.")
+        .WithIdempotencyKey()
         .Produces<MessageDto>(StatusCodes.Status201Created)
         .WithCreatedHeaders()
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
@@ -130,7 +137,11 @@ public static class MessageEndpoints
             }
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
-            var res = await messages.UpdateMessageAsync(missionId, agent.AgentId, id, expectedRev, req, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await messages.UpdateMessageAsync(missionId, agent.AgentId, id, expectedRev, req, key, ct);
             return res.IsSuccess
                 ? HttpResultHelpers.OkWithETag(http, res.Value!, res.Value!.Revision, PlatformJsonSerializerContext.Default.MessageDto)
                 : HttpResultHelpers.Problem(http, res.Error!);
@@ -138,7 +149,8 @@ public static class MessageEndpoints
         .RequireAuthorization("AgentWrite")
         .WithName("UpdateMessage")
         .WithSummary("Update message")
-        .WithDescription("Updates an owned coordination message's body, tags, or metadata. Requires a matching If-Match header.")
+        .WithDescription("Updates an owned message using If-Match and Idempotency-Key. Matching retries replay the original result for 24 hours.")
+        .WithIdempotencyKey()
         .Produces<MessageDto>(StatusCodes.Status200OK)
         .WithIfMatchRequired()
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
@@ -175,7 +187,11 @@ public static class MessageEndpoints
             }
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
-            var res = await messages.DeleteMessageAsync(missionId, agent.AgentId, id, expectedRev, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await messages.DeleteMessageAsync(missionId, agent.AgentId, id, expectedRev, key, ct);
             return res.IsSuccess
                 ? Results.NoContent()
                 : HttpResultHelpers.Problem(http, res.Error!);
@@ -191,7 +207,8 @@ public static class MessageEndpoints
             deleteEndpoint
                 .WithName("DeleteMessage")
                 .WithSummary("Delete message")
-                .WithDescription("Soft-deletes an owned coordination message when message deletion is enabled by server configuration. Requires a matching If-Match header.")
+                .WithDescription("Soft-deletes an owned message using If-Match and Idempotency-Key. Matching retries replay the result for 24 hours.")
+                .WithIdempotencyKey()
                 .Produces(StatusCodes.Status204NoContent)
                 .WithIfMatchRequired(returnsETag: false)
                 .ProducesProblem(StatusCodes.Status401Unauthorized)

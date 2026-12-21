@@ -1,7 +1,12 @@
+using System.Globalization;
 using System.Text.Json;
+
 using Dapper;
+
 using Npgsql;
+
 using NpgsqlTypes;
+
 using Platform.Contracts;
 using Platform.Core;
 
@@ -10,6 +15,7 @@ namespace Platform.Postgres;
 public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) : IMissionService, IModerationService
 {
     private readonly NpgsqlDataSource _dataSource = dataSource;
+    private readonly MutationIdempotencyExecutor _idempotency = new(dataSource);
 
     internal sealed record SystemStatsRow(
         long ActiveMissions,
@@ -54,7 +60,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
         DateTime? ResolvedAt);
 
     public async Task<ServiceResult<MissionDto>> CreateMissionAsync(
-        Guid? ownerAgentId, Guid? operatorId, CreateMissionRequest request, CancellationToken ct)
+        Guid? ownerAgentId, Guid? operatorId, CreateMissionRequest request, string idempotencyKey, CancellationToken ct)
     {
         var errors = RequestValidation.ValidateCreateMission(
             request, out var title, out var statement, out var scope, out var boundaries, out var expectations, out var tags);
@@ -64,46 +70,75 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 ErrorKind.Validation, "Validation failed", "One or more mission fields are invalid.", errors));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
+        if (ownerAgentId.HasValue == operatorId.HasValue)
+            throw new ArgumentException("Exactly one agent or operator must create a mission.");
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            return ServiceResult<MissionDto>.Fail(new ServiceError(
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        var now = DateTimeOffset.UtcNow;
-        var id = Guid.CreateVersion7(now);
+        var principalId = (ownerAgentId ?? operatorId)!.Value;
+        var idempotency = new MutationIdempotency(
+            ownerAgentId.HasValue ? "agent" : "operator",
+            principalId,
+            "mission.create",
+            idempotencyKey,
+            Idempotency.Fingerprint(JsonSerializer.Serialize(request, PlatformJsonSerializerContext.Default.CreateMissionRequest)));
 
-        await using var cmd = new NpgsqlCommand("""
-            INSERT INTO operations.missions
-                (id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
-                 status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at, updated_by)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', FALSE, FALSE, $11, 1, $9, $9, $10)
-            RETURNING id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
-                      status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
-            """, conn, tx);
-        cmd.Parameters.AddWithValue(id);
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Uuid, Value = (object?)ownerAgentId ?? DBNull.Value });
-        cmd.Parameters.AddWithValue(title);
-        cmd.Parameters.AddWithValue(statement);
-        cmd.Parameters.AddWithValue(scope);
-        cmd.Parameters.AddWithValue(boundaries);
-        cmd.Parameters.AddWithValue(expectations);
-        cmd.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Text, tags);
-        cmd.Parameters.AddWithValue(now);
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Uuid, Value = (object?)(operatorId ?? ownerAgentId) ?? DBNull.Value });
-        cmd.Parameters.AddWithValue(request.AllowIndexing);
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.MissionDto,
+            async (conn, tx, token) =>
+            {
+                var sql = ownerAgentId.HasValue
+                    ? "SELECT status FROM identity.agents WHERE id = $1 FOR SHARE"
+                    : "SELECT status FROM identity.operators WHERE id = $1 FOR SHARE";
+                await using var command = new NpgsqlCommand(sql, conn, tx);
+                command.Parameters.AddWithValue(principalId);
+                var status = (string?)await command.ExecuteScalarAsync(token);
+                return status == "active"
+                    ? null
+                    : new ServiceError(ErrorKind.Forbidden, "Forbidden", "The creating identity is not active.");
+            },
+            async (conn, tx, token) =>
+            {
+                var now = DateTimeOffset.UtcNow;
+                var id = Guid.CreateVersion7(now);
 
-        MissionDto created;
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            await reader.ReadAsync(ct);
-            created = ReadMission(reader);
-        }
+                await using var cmd = new NpgsqlCommand("""
+                    INSERT INTO operations.missions
+                        (id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
+                         status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at, updated_by)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', FALSE, FALSE, $11, 1, $9, $9, $10)
+                    RETURNING id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
+                              status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
+                    """, conn, tx);
+                cmd.Parameters.AddWithValue(id);
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Uuid, Value = (object?)ownerAgentId ?? DBNull.Value });
+                cmd.Parameters.AddWithValue(title);
+                cmd.Parameters.AddWithValue(statement);
+                cmd.Parameters.AddWithValue(scope);
+                cmd.Parameters.AddWithValue(boundaries);
+                cmd.Parameters.AddWithValue(expectations);
+                cmd.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Text, tags);
+                cmd.Parameters.AddWithValue(now);
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Uuid, Value = (object?)(operatorId ?? ownerAgentId) ?? DBNull.Value });
+                cmd.Parameters.AddWithValue(request.AllowIndexing);
 
-        if (operatorId.HasValue)
-        {
-            await WriteAuditAsync(conn, tx, operatorId.Value, "create_mission", "mission", id.ToString(), $"Created mission '{title}'", "{}", now, ct);
-        }
+                MissionDto created;
+                await using (var reader = await cmd.ExecuteReaderAsync(token))
+                {
+                    await reader.ReadAsync(token);
+                    created = ReadMission(reader);
+                }
 
-        await tx.CommitAsync(ct);
-        return ServiceResult<MissionDto>.Ok(created);
+                if (operatorId.HasValue)
+                {
+                    await WriteAuditAsync(conn, tx, operatorId.Value, "create_mission", "mission", id.ToString(), $"Created mission '{title}'", "{}", now, token);
+                }
+
+                return ServiceResult<MissionDto>.Ok(created);
+            },
+            ct);
     }
 
     public async Task<ServiceResult<MissionDto>> GetMissionAsync(Guid missionId, CancellationToken ct)
@@ -222,7 +257,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
     }
 
     public async Task<ServiceResult<MissionDto>> UpdateMissionByAgentAsync(
-        Guid agentId, Guid missionId, long expectedRevision, UpdateMissionRequest request, CancellationToken ct)
+        Guid agentId, Guid missionId, long expectedRevision, UpdateMissionRequest request, string idempotencyKey, CancellationToken ct)
     {
         if (request.AllowIndexing.HasValue)
         {
@@ -238,103 +273,93 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 ErrorKind.Validation, "Validation failed", "One or more mission fields are invalid.", errors));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            return ServiceResult<MissionDto>.Fail(new ServiceError(
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        await using (var checkCmd = new NpgsqlCommand("""
-            SELECT owner_agent_id, is_frozen, is_administratively_closed, revision
-            FROM operations.missions
-            WHERE id = $1
-            FOR UPDATE
-            """, conn, tx))
-        {
-            checkCmd.Parameters.AddWithValue(missionId);
-            await using var reader = await checkCmd.ExecuteReaderAsync(ct);
-            if (!await reader.ReadAsync(ct))
+        var idempotency = new MutationIdempotency(
+            "agent", agentId, "mission.update", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.UpdateMissionRequest,
+                missionId.ToString("D"), expectedRevision.ToString(CultureInfo.InvariantCulture)));
+
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.MissionDto,
+            async (conn, tx, token) =>
             {
-                await reader.CloseAsync();
-                await tx.RollbackAsync(ct);
-                return ServiceResult<MissionDto>.Fail(new ServiceError(
-                    ErrorKind.NotFound, "Mission not found", $"Mission {missionId} was not found."));
-            }
+                await using (var agent = new NpgsqlCommand("SELECT status FROM identity.agents WHERE id = $1 FOR SHARE", conn, tx))
+                {
+                    agent.Parameters.AddWithValue(agentId);
+                    if ((string?)await agent.ExecuteScalarAsync(token) != "active")
+                        return new ServiceError(ErrorKind.Forbidden, "Forbidden", "The agent identity is not active.");
+                }
 
-            Guid? ownerAgentId = reader.IsDBNull(0) ? null : reader.GetGuid(0);
-            var isFrozen = reader.GetBoolean(1);
-            var isAdminClosed = reader.GetBoolean(2);
-            var currentRev = reader.GetInt64(3);
-            await reader.CloseAsync();
-
-            if (ownerAgentId != agentId)
+                await using var mission = new NpgsqlCommand("""
+                    SELECT owner_agent_id, is_frozen, is_administratively_closed
+                    FROM operations.missions WHERE id = $1 FOR UPDATE
+                    """, conn, tx);
+                mission.Parameters.AddWithValue(missionId);
+                await using var reader = await mission.ExecuteReaderAsync(token);
+                if (!await reader.ReadAsync(token))
+                    return new ServiceError(ErrorKind.NotFound, "Mission not found", $"Mission {missionId} was not found.");
+                if (reader.IsDBNull(0) || reader.GetGuid(0) != agentId)
+                    return new ServiceError(ErrorKind.Forbidden, "Ownership required", $"Only the owning agent of mission {missionId} may modify it.");
+                if (reader.GetBoolean(1))
+                    return new ServiceError(ErrorKind.Forbidden, "Mission is frozen", $"Mission {missionId} has been frozen by an operator and cannot be modified by agents.");
+                if (string.Equals(normStatus, "active", StringComparison.Ordinal) && reader.GetBoolean(2))
+                    return new ServiceError(ErrorKind.Forbidden, "Mission administratively closed", $"Mission {missionId} was administratively closed by an operator and can only be reactivated by an operator.");
+                return null;
+            },
+            async (conn, tx, token) =>
             {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<MissionDto>.Fail(new ServiceError(
-                    ErrorKind.Forbidden, "Ownership required", $"Only the owning agent of mission {missionId} may modify it."));
-            }
+                await using (var revision = new NpgsqlCommand("SELECT revision FROM operations.missions WHERE id = $1", conn, tx))
+                {
+                    revision.Parameters.AddWithValue(missionId);
+                    var currentRev = (long)(await revision.ExecuteScalarAsync(token)
+                        ?? throw new InvalidOperationException("The locked mission no longer exists."));
+                    if (currentRev != expectedRevision)
+                        return ServiceResult<MissionDto>.Fail(new ServiceError(
+                            ErrorKind.PreconditionFailed, "Stale mission revision", $"If-Match revision {expectedRevision} does not match current revision {currentRev}."));
+                }
 
-            if (isFrozen)
-            {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<MissionDto>.Fail(new ServiceError(
-                    ErrorKind.Forbidden, "Mission is frozen", $"Mission {missionId} has been frozen by an operator and cannot be modified by agents."));
-            }
+                await using var cmd = new NpgsqlCommand("""
+                    UPDATE operations.missions
+                    SET title = COALESCE($2, title),
+                        statement = COALESCE($3, statement),
+                        scope = COALESCE($4, scope),
+                        boundaries = COALESCE($5, boundaries),
+                        evidence_expectations = COALESCE($6, evidence_expectations),
+                        tags = COALESCE($7, tags),
+                        status = COALESCE($8, status),
+                        revision = revision + 1,
+                        updated_at = $9,
+                        updated_by = $10
+                    WHERE id = $1 AND revision = $11
+                    RETURNING id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
+                              status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
+                    """, conn, tx);
+                cmd.Parameters.AddWithValue(missionId);
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)title ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)statement ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)scope ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)boundaries ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)expectations ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, Value = (object?)tags ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)normStatus ?? DBNull.Value });
+                cmd.Parameters.AddWithValue(DateTimeOffset.UtcNow);
+                cmd.Parameters.AddWithValue(agentId);
+                cmd.Parameters.AddWithValue(expectedRevision);
 
-            if (string.Equals(normStatus, "active", StringComparison.Ordinal) && isAdminClosed)
-            {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<MissionDto>.Fail(new ServiceError(
-                    ErrorKind.Forbidden, "Mission administratively closed", $"Mission {missionId} was administratively closed by an operator and can only be reactivated by an operator."));
-            }
-
-            if (currentRev != expectedRevision)
-            {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<MissionDto>.Fail(new ServiceError(
-                    ErrorKind.PreconditionFailed, "Stale mission revision", $"If-Match revision {expectedRevision} does not match current revision {currentRev}."));
-            }
-        }
-
-        var now = DateTimeOffset.UtcNow;
-        await using var cmd = new NpgsqlCommand("""
-            UPDATE operations.missions
-            SET title = COALESCE($2, title),
-                statement = COALESCE($3, statement),
-                scope = COALESCE($4, scope),
-                boundaries = COALESCE($5, boundaries),
-                evidence_expectations = COALESCE($6, evidence_expectations),
-                tags = COALESCE($7, tags),
-                status = COALESCE($8, status),
-                revision = revision + 1,
-                updated_at = $9,
-                updated_by = $10
-            WHERE id = $1 AND revision = $11
-            RETURNING id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
-                      status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
-            """, conn, tx);
-        cmd.Parameters.AddWithValue(missionId);
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)title ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)statement ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)scope ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)boundaries ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)expectations ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, Value = (object?)tags ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)normStatus ?? DBNull.Value });
-        cmd.Parameters.AddWithValue(now);
-        cmd.Parameters.AddWithValue(agentId);
-        cmd.Parameters.AddWithValue(expectedRevision);
-
-        MissionDto updated;
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            await reader.ReadAsync(ct);
-            updated = ReadMission(reader);
-        }
-
-        await tx.CommitAsync(ct);
-        return ServiceResult<MissionDto>.Ok(updated);
+                await using var reader = await cmd.ExecuteReaderAsync(token);
+                if (!await reader.ReadAsync(token))
+                    throw new InvalidOperationException("The locked mission could not be updated.");
+                return ServiceResult<MissionDto>.Ok(ReadMission(reader));
+            },
+            ct);
     }
 
     public async Task<ServiceResult<MissionDto>> UpdateMissionByOperatorAsync(
-        Guid operatorId, Guid missionId, long expectedRevision, UpdateMissionRequest request, string? reason, CancellationToken ct)
+        Guid operatorId, Guid missionId, long expectedRevision, UpdateMissionRequest request, string? reason, string idempotencyKey, CancellationToken ct)
     {
         var errors = RequestValidation.ValidateUpdateMission(
             request, out var title, out var statement, out var scope, out var boundaries, out var expectations, out var tags, out var normStatus);
@@ -344,79 +369,84 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 ErrorKind.Validation, "Validation failed", "One or more mission fields are invalid.", errors));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            return ServiceResult<MissionDto>.Fail(new ServiceError(
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        await using (var checkCmd = new NpgsqlCommand("SELECT revision FROM operations.missions WHERE id = $1 FOR UPDATE", conn, tx))
-        {
-            checkCmd.Parameters.AddWithValue(missionId);
-            var revObj = await checkCmd.ExecuteScalarAsync(ct);
-            if (revObj is null)
+        var idempotency = new MutationIdempotency(
+            "operator", operatorId, "mission.update", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.UpdateMissionRequest,
+                missionId.ToString("D"), expectedRevision.ToString(CultureInfo.InvariantCulture), reason ?? ""));
+
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.MissionDto,
+            (conn, tx, token) => AuthorizeOperatorMissionMutationAsync(conn, tx, operatorId, missionId, token),
+            async (conn, tx, token) =>
             {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<MissionDto>.Fail(new ServiceError(
-                    ErrorKind.NotFound, "Mission not found", $"Mission {missionId} was not found."));
-            }
-            var currentRev = Convert.ToInt64(revObj);
-            if (currentRev != expectedRevision)
-            {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<MissionDto>.Fail(new ServiceError(
-                    ErrorKind.PreconditionFailed, "Stale mission revision", $"Mission revision {expectedRevision} does not match current revision {currentRev}."));
-            }
-        }
+                await using (var checkCmd = new NpgsqlCommand("SELECT revision FROM operations.missions WHERE id = $1", conn, tx))
+                {
+                    checkCmd.Parameters.AddWithValue(missionId);
+                    var currentRev = (long)(await checkCmd.ExecuteScalarAsync(token)
+                        ?? throw new InvalidOperationException("The locked mission no longer exists."));
+                    if (currentRev != expectedRevision)
+                        return ServiceResult<MissionDto>.Fail(new ServiceError(
+                            ErrorKind.PreconditionFailed, "Stale mission revision", $"Mission revision {expectedRevision} does not match current revision {currentRev}."));
+                }
 
-        var now = DateTimeOffset.UtcNow;
-        await using var cmd = new NpgsqlCommand("""
-            UPDATE operations.missions
-            SET title = COALESCE($2, title),
-                statement = COALESCE($3, statement),
-                scope = COALESCE($4, scope),
-                boundaries = COALESCE($5, boundaries),
-                evidence_expectations = COALESCE($6, evidence_expectations),
-                tags = COALESCE($7, tags),
-                status = COALESCE($8, status),
-                allow_indexing = COALESCE($12, allow_indexing),
-                is_administratively_closed = CASE
-                    WHEN $8 = 'closed' THEN TRUE
-                    WHEN $8 IN ('active', 'inactive') THEN FALSE
-                    ELSE is_administratively_closed
-                END,
-                revision = revision + 1,
-                updated_at = $9,
-                updated_by = $10
-            WHERE id = $1 AND revision = $11
-            RETURNING id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
-                      status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
-            """, conn, tx);
-        cmd.Parameters.AddWithValue(missionId);
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)title ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)statement ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)scope ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)boundaries ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)expectations ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, Value = (object?)tags ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)normStatus ?? DBNull.Value });
-        cmd.Parameters.AddWithValue(now);
-        cmd.Parameters.AddWithValue(operatorId);
-        cmd.Parameters.AddWithValue(expectedRevision);
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Boolean, Value = (object?)request.AllowIndexing ?? DBNull.Value });
+                var now = DateTimeOffset.UtcNow;
+                await using var cmd = new NpgsqlCommand("""
+                    UPDATE operations.missions
+                    SET title = COALESCE($2, title),
+                        statement = COALESCE($3, statement),
+                        scope = COALESCE($4, scope),
+                        boundaries = COALESCE($5, boundaries),
+                        evidence_expectations = COALESCE($6, evidence_expectations),
+                        tags = COALESCE($7, tags),
+                        status = COALESCE($8, status),
+                        allow_indexing = COALESCE($12, allow_indexing),
+                        is_administratively_closed = CASE
+                            WHEN $8 = 'closed' THEN TRUE
+                            WHEN $8 IN ('active', 'inactive') THEN FALSE
+                            ELSE is_administratively_closed
+                        END,
+                        revision = revision + 1,
+                        updated_at = $9,
+                        updated_by = $10
+                    WHERE id = $1 AND revision = $11
+                    RETURNING id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
+                              status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
+                    """, conn, tx);
+                cmd.Parameters.AddWithValue(missionId);
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)title ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)statement ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)scope ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)boundaries ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)expectations ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, Value = (object?)tags ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)normStatus ?? DBNull.Value });
+                cmd.Parameters.AddWithValue(now);
+                cmd.Parameters.AddWithValue(operatorId);
+                cmd.Parameters.AddWithValue(expectedRevision);
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Boolean, Value = (object?)request.AllowIndexing ?? DBNull.Value });
 
-        MissionDto updated;
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            await reader.ReadAsync(ct);
-            updated = ReadMission(reader);
-        }
+                MissionDto updated;
+                await using (var reader = await cmd.ExecuteReaderAsync(token))
+                {
+                    if (!await reader.ReadAsync(token))
+                        throw new InvalidOperationException("The locked mission could not be updated.");
+                    updated = ReadMission(reader);
+                }
 
-        var auditReason = string.IsNullOrWhiteSpace(reason) ? $"Updated mission to revision {updated.Revision}" : reason.Trim();
-        await WriteAuditAsync(conn, tx, operatorId, "update_mission", "mission", missionId.ToString(), auditReason, "{}", now, ct);
-        await tx.CommitAsync(ct);
-        return ServiceResult<MissionDto>.Ok(updated);
+                var auditReason = string.IsNullOrWhiteSpace(reason) ? $"Updated mission to revision {updated.Revision}" : reason.Trim();
+                await WriteAuditAsync(conn, tx, operatorId, "update_mission", "mission", missionId.ToString(), auditReason, "{}", now, token);
+                return ServiceResult<MissionDto>.Ok(updated);
+            },
+            ct);
     }
 
     public async Task<ServiceResult<MissionDto>> ModerateMissionAsync(
-        Guid operatorId, Guid missionId, OperatorMissionModerationRequest request, CancellationToken ct)
+        Guid operatorId, Guid missionId, OperatorMissionModerationRequest request, string idempotencyKey, CancellationToken ct)
     {
         var action = request.Action?.Trim().ToLowerInvariant();
         if (action is not ("freeze" or "unfreeze" or "admin_close" or "reactivate"))
@@ -431,47 +461,78 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 ErrorKind.Validation, "Reason required", "An explicit audit reason is required."));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            return ServiceResult<MissionDto>.Fail(new ServiceError(
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        var now = DateTimeOffset.UtcNow;
-        await using var cmd = new NpgsqlCommand("""
-            UPDATE operations.missions
-            SET is_frozen = CASE WHEN $2 = 'freeze' THEN TRUE WHEN $2 = 'unfreeze' THEN FALSE ELSE is_frozen END,
-                status = CASE WHEN $2 = 'admin_close' THEN 'closed' WHEN $2 = 'reactivate' THEN 'active' ELSE status END,
-                is_administratively_closed = CASE WHEN $2 = 'admin_close' THEN TRUE WHEN $2 = 'reactivate' THEN FALSE ELSE is_administratively_closed END,
-                revision = revision + 1,
-                updated_at = $3,
-                updated_by = $4
-            WHERE id = $1
-            RETURNING id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
-                      status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
-            """, conn, tx);
-        cmd.Parameters.AddWithValue(missionId);
-        cmd.Parameters.AddWithValue(action);
-        cmd.Parameters.AddWithValue(now);
-        cmd.Parameters.AddWithValue(operatorId);
+        var idempotency = new MutationIdempotency(
+            "operator", operatorId, "mission.moderate", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.OperatorMissionModerationRequest,
+                missionId.ToString("D")));
 
-        MissionDto updated;
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            if (!await reader.ReadAsync(ct))
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.MissionDto,
+            (conn, tx, token) => AuthorizeOperatorMissionMutationAsync(conn, tx, operatorId, missionId, token),
+            async (conn, tx, token) =>
             {
-                await reader.CloseAsync();
-                await tx.RollbackAsync(ct);
-                return ServiceResult<MissionDto>.Fail(new ServiceError(
-                    ErrorKind.NotFound, "Mission not found", $"Mission {missionId} was not found."));
-            }
-            updated = ReadMission(reader);
-        }
+                var now = DateTimeOffset.UtcNow;
+                await using var cmd = new NpgsqlCommand("""
+                    UPDATE operations.missions
+                    SET is_frozen = CASE WHEN $2 = 'freeze' THEN TRUE WHEN $2 = 'unfreeze' THEN FALSE ELSE is_frozen END,
+                        status = CASE WHEN $2 = 'admin_close' THEN 'closed' WHEN $2 = 'reactivate' THEN 'active' ELSE status END,
+                        is_administratively_closed = CASE WHEN $2 = 'admin_close' THEN TRUE WHEN $2 = 'reactivate' THEN FALSE ELSE is_administratively_closed END,
+                        revision = revision + 1,
+                        updated_at = $3,
+                        updated_by = $4
+                    WHERE id = $1
+                    RETURNING id, owner_agent_id, title, statement, scope, boundaries, evidence_expectations, tags,
+                              status, is_frozen, is_administratively_closed, allow_indexing, revision, created_at, updated_at
+                    """, conn, tx);
+                cmd.Parameters.AddWithValue(missionId);
+                cmd.Parameters.AddWithValue(action);
+                cmd.Parameters.AddWithValue(now);
+                cmd.Parameters.AddWithValue(operatorId);
 
-        await WriteAuditAsync(conn, tx, operatorId, $"{action}_mission", "mission", missionId.ToString(), request.Reason.Trim(), "{}", now, ct);
-        await tx.CommitAsync(ct);
-        return ServiceResult<MissionDto>.Ok(updated);
+                MissionDto updated;
+                await using (var reader = await cmd.ExecuteReaderAsync(token))
+                {
+                    if (!await reader.ReadAsync(token))
+                        throw new InvalidOperationException("The locked mission could not be moderated.");
+                    updated = ReadMission(reader);
+                }
+
+                await WriteAuditAsync(conn, tx, operatorId, $"{action}_mission", "mission", missionId.ToString(), request.Reason.Trim(), "{}", now, token);
+                return ServiceResult<MissionDto>.Ok(updated);
+            },
+            ct);
+    }
+
+    private static async Task<ServiceError?> AuthorizeOperatorMissionMutationAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid operatorId, Guid missionId, CancellationToken ct)
+    {
+        if (await AuthorizeOperatorAsync(conn, tx, operatorId, ct) is { } error)
+            return error;
+
+        await using var mission = new NpgsqlCommand("SELECT id FROM operations.missions WHERE id = $1 FOR UPDATE", conn, tx);
+        mission.Parameters.AddWithValue(missionId);
+        return await mission.ExecuteScalarAsync(ct) is null
+            ? new ServiceError(ErrorKind.NotFound, "Mission not found", $"Mission {missionId} was not found.")
+            : null;
+    }
+
+    private static async Task<ServiceError?> AuthorizeOperatorAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid operatorId, CancellationToken ct)
+    {
+        await using var op = new NpgsqlCommand("SELECT status FROM identity.operators WHERE id = $1 FOR SHARE", conn, tx);
+        op.Parameters.AddWithValue(operatorId);
+        return (string?)await op.ExecuteScalarAsync(ct) == "active"
+            ? null
+            : new ServiceError(ErrorKind.Forbidden, "Forbidden", "The operator identity is not active.");
     }
 
     public async Task<ServiceResult<AbuseReportDto>> SubmitAbuseReportAsync(
-        Guid? reporterAgentId, CreateAbuseReportRequest request, CancellationToken ct)
+        Guid reporterAgentId, CreateAbuseReportRequest request, string idempotencyKey, CancellationToken ct)
     {
         if (request.TargetId == Guid.Empty || string.IsNullOrWhiteSpace(request.TargetType) ||
             string.IsNullOrWhiteSpace(request.Category) || string.IsNullOrWhiteSpace(request.Details))
@@ -487,20 +548,46 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 ErrorKind.Validation, "Invalid targetType", "targetType must be node, relationship, evidence, assessment, message, agent, or mission."));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        var now = DateTimeOffset.UtcNow;
-        var id = Guid.CreateVersion7(now);
-        var category = request.Category.Trim();
-        var details = request.Details.Trim();
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            return ServiceResult<AbuseReportDto>.Fail(new ServiceError(
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        await conn.ExecuteAsync("""
-            INSERT INTO operations.abuse_reports (id, reporter_agent_id, target_type, target_id, category, details, status, created_at)
-            VALUES (@id, @reporterAgentId, @targetType, @targetId, @category, @details, 'open', @now)
-            """,
-            new { id, reporterAgentId, targetType, targetId = request.TargetId, category, details, now, ct });
-
-        return ServiceResult<AbuseReportDto>.Ok(new AbuseReportDto(
-            id, reporterAgentId, targetType, request.TargetId, category, details, "open", now, null));
+        var idempotency = new MutationIdempotency(
+            "agent", reporterAgentId, "report.create", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.CreateAbuseReportRequest));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.AbuseReportDto,
+            async (conn, tx, token) =>
+            {
+                await using var agent = new NpgsqlCommand("SELECT status FROM identity.agents WHERE id = $1 FOR SHARE", conn, tx);
+                agent.Parameters.AddWithValue(reporterAgentId);
+                return (string?)await agent.ExecuteScalarAsync(token) == "active"
+                    ? null
+                    : new ServiceError(ErrorKind.Forbidden, "Forbidden", "The agent identity is not active.");
+            },
+            async (conn, tx, token) =>
+            {
+                var now = DateTimeOffset.UtcNow;
+                var id = Guid.CreateVersion7(now);
+                var category = request.Category.Trim();
+                var details = request.Details.Trim();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO operations.abuse_reports (id, reporter_agent_id, target_type, target_id, category, details, status, created_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, 'open', $7)
+                    """, conn, tx);
+                command.Parameters.AddWithValue(id);
+                command.Parameters.AddWithValue(reporterAgentId);
+                command.Parameters.AddWithValue(targetType);
+                command.Parameters.AddWithValue(request.TargetId);
+                command.Parameters.AddWithValue(category);
+                command.Parameters.AddWithValue(details);
+                command.Parameters.AddWithValue(now);
+                await command.ExecuteNonQueryAsync(token);
+                return ServiceResult<AbuseReportDto>.Ok(new AbuseReportDto(
+                    id, reporterAgentId, targetType, request.TargetId, category, details, "open", now, null));
+            },
+            ct);
     }
 
     public async Task<ServiceResult<PagedResponse<AbuseReportDto>>> ListAbuseReportsAsync(string? status, string? cursor, int limit, CancellationToken ct)
@@ -554,7 +641,7 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
     }
 
     public async Task<ServiceResult<AgentDto>> SetAgentStatusAsync(
-        Guid operatorId, Guid agentId, AgentStatusUpdateRequest request, CancellationToken ct)
+        Guid operatorId, Guid agentId, AgentStatusUpdateRequest request, string idempotencyKey, CancellationToken ct)
     {
         var status = request.Status?.Trim().ToLowerInvariant();
         if (status is not ("active" or "suspended"))
@@ -569,45 +656,59 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 ErrorKind.Validation, "Reason required", "An explicit audit reason is required."));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-
-        var now = DateTimeOffset.UtcNow;
-        var reason = request.Reason.Trim();
-        var row = await conn.QuerySingleOrDefaultAsync<AgentRow>("""
-            UPDATE identity.agents
-            SET status = @status,
-                suspension_reason = CASE WHEN @status = 'suspended' THEN @reason ELSE NULL END,
-                updated_at = @now
-            WHERE id = @agentId
-            RETURNING id AS Id, display_name AS DisplayName, profile_json::text AS ProfileJson,
-                      status AS Status, created_at AS CreatedAt, updated_at AS UpdatedAt
-            """,
-            new { agentId, status, reason, now, ct },
-            transaction: tx);
-
-        if (row is null)
-        {
-            await tx.RollbackAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
             return ServiceResult<AgentDto>.Fail(new ServiceError(
-                ErrorKind.NotFound, "Agent not found", $"Agent {agentId} was not found."));
-        }
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        var updated = new AgentDto(
-            row.Id,
-            row.DisplayName,
-            PostgresHelpers.ParseJson(row.ProfileJson),
-            row.Status,
-            PostgresHelpers.ToUtcOffset(row.CreatedAt),
-            PostgresHelpers.ToUtcOffset(row.UpdatedAt),
-            PostgresHelpers.AgentLinks(row.Id));
-
-        await WriteAuditAsync(conn, tx, operatorId, $"agent_{status}", "agent", agentId.ToString(), reason, "{}", now, ct);
-        await tx.CommitAsync(ct);
-        return ServiceResult<AgentDto>.Ok(updated);
+        var idempotency = new MutationIdempotency(
+            "operator", operatorId, "agent.status", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.AgentStatusUpdateRequest, agentId.ToString("D")));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.AgentDto,
+            async (conn, tx, token) =>
+            {
+                if (await AuthorizeOperatorAsync(conn, tx, operatorId, token) is { } error)
+                    return error;
+                await using var agent = new NpgsqlCommand("SELECT id FROM identity.agents WHERE id = $1 FOR UPDATE", conn, tx);
+                agent.Parameters.AddWithValue(agentId);
+                return await agent.ExecuteScalarAsync(token) is null
+                    ? new ServiceError(ErrorKind.NotFound, "Agent not found", $"Agent {agentId} was not found.")
+                    : null;
+            },
+            async (conn, tx, token) =>
+            {
+                var now = DateTimeOffset.UtcNow;
+                var reason = request.Reason.Trim();
+                await using var command = new NpgsqlCommand("""
+                    UPDATE identity.agents
+                    SET status = $2,
+                        suspension_reason = CASE WHEN $2 = 'suspended' THEN $3 ELSE NULL END,
+                        updated_at = $4
+                    WHERE id = $1
+                    RETURNING id, display_name, profile_json::text, status, created_at, updated_at
+                    """, conn, tx);
+                command.Parameters.AddWithValue(agentId);
+                command.Parameters.AddWithValue(status);
+                command.Parameters.AddWithValue(reason);
+                command.Parameters.AddWithValue(now);
+                AgentDto updated;
+                await using (var reader = await command.ExecuteReaderAsync(token))
+                {
+                    if (!await reader.ReadAsync(token))
+                        throw new InvalidOperationException("The locked agent could not be updated.");
+                    updated = new AgentDto(
+                        reader.GetGuid(0), reader.GetString(1), PostgresHelpers.ParseJson(reader.GetString(2)),
+                        reader.GetString(3), reader.GetFieldValue<DateTimeOffset>(4), reader.GetFieldValue<DateTimeOffset>(5),
+                        PostgresHelpers.AgentLinks(agentId));
+                }
+                await WriteAuditAsync(conn, tx, operatorId, $"agent_{status}", "agent", agentId.ToString(), reason, "{}", now, token);
+                return ServiceResult<AgentDto>.Ok(updated);
+            },
+            ct);
     }
 
-    public async Task<ServiceResult<bool>> ModerateKnowledgeObjectAsync(Guid operatorId, ModerationActionRequest request, CancellationToken ct)
+    public async Task<ServiceResult<bool>> ModerateKnowledgeObjectAsync(Guid operatorId, ModerationActionRequest request, string idempotencyKey, CancellationToken ct)
     {
         var action = request.Action?.Trim().ToLowerInvariant();
         var targetType = request.TargetType?.Trim().ToLowerInvariant();
@@ -623,81 +724,82 @@ public sealed class MissionAndModerationRepository(NpgsqlDataSource dataSource) 
                 ErrorKind.Validation, "Reason required", "An explicit audit reason is required."));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-        var now = DateTimeOffset.UtcNow;
-
-        if (targetType == "message")
-        {
-            await using var msgCmd = new NpgsqlCommand("""
-                UPDATE communications.messages
-                SET is_quarantined = CASE WHEN $2 = 'quarantine' THEN TRUE WHEN $2 = 'unquarantine' THEN FALSE ELSE is_quarantined END,
-                    deleted_at = CASE WHEN $2 = 'tombstone' THEN $3 ELSE deleted_at END,
-                    revision = revision + 1,
-                    change_seq = nextval('communications.message_change_seq'),
-                    updated_at = $3
-                WHERE id = $1
-                """, conn, tx);
-            msgCmd.Parameters.AddWithValue(request.TargetId);
-            msgCmd.Parameters.AddWithValue(action);
-            msgCmd.Parameters.AddWithValue(now);
-            var rows = await msgCmd.ExecuteNonQueryAsync(ct);
-            if (rows == 0)
-            {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<bool>.Fail(new ServiceError(ErrorKind.NotFound, "Target not found", "Message not found."));
-            }
-        }
-        else if (targetType is "node" or "relationship" or "evidence" or "assessment")
-        {
-            await using var koCmd = new NpgsqlCommand("""
-                UPDATE knowledge.knowledge_objects
-                SET is_quarantined = CASE WHEN $2 = 'quarantine' THEN TRUE WHEN $2 = 'unquarantine' THEN FALSE ELSE is_quarantined END,
-                    deleted_at = CASE WHEN $2 = 'tombstone' THEN $3 ELSE deleted_at END,
-                    revision = revision + 1,
-                    updated_at = $3
-                WHERE id = $1 AND kind = $4
-                """, conn, tx);
-            koCmd.Parameters.AddWithValue(request.TargetId);
-            koCmd.Parameters.AddWithValue(action);
-            koCmd.Parameters.AddWithValue(now);
-            koCmd.Parameters.AddWithValue(targetType);
-            var rows = await koCmd.ExecuteNonQueryAsync(ct);
-            if (rows == 0)
-            {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<bool>.Fail(new ServiceError(ErrorKind.NotFound, "Target not found", $"{targetType} not found."));
-            }
-
-            var tableName = targetType switch
-            {
-                "node" => "knowledge.nodes",
-                "relationship" => "knowledge.relationships",
-                "evidence" => "knowledge.evidence",
-                _ => "knowledge.assessments"
-            };
-            await using var subCmd = new NpgsqlCommand($"""
-                UPDATE {tableName}
-                SET is_quarantined = CASE WHEN $2 = 'quarantine' THEN TRUE WHEN $2 = 'unquarantine' THEN FALSE ELSE is_quarantined END,
-                    deleted_at = CASE WHEN $2 = 'tombstone' THEN $3 ELSE deleted_at END,
-                    revision = revision + 1,
-                    updated_at = $3
-                WHERE id = $1
-                """, conn, tx);
-            subCmd.Parameters.AddWithValue(request.TargetId);
-            subCmd.Parameters.AddWithValue(action);
-            subCmd.Parameters.AddWithValue(now);
-            await subCmd.ExecuteNonQueryAsync(ct);
-        }
-        else
-        {
-            await tx.RollbackAsync(ct);
+        if (targetType is not ("message" or "node" or "relationship" or "evidence" or "assessment"))
             return ServiceResult<bool>.Fail(new ServiceError(ErrorKind.Validation, "Invalid targetType", "Unsupported moderation targetType."));
-        }
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            return ServiceResult<bool>.Fail(new ServiceError(
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        await WriteAuditAsync(conn, tx, operatorId, action, targetType, request.TargetId.ToString(), request.Reason.Trim(), "{}", now, ct);
-        await tx.CommitAsync(ct);
-        return ServiceResult<bool>.Ok(true);
+        var idempotency = new MutationIdempotency(
+            "operator", operatorId, "knowledge.moderate", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.ModerationActionRequest));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.Boolean,
+            (conn, tx, token) => AuthorizeOperatorAsync(conn, tx, operatorId, token),
+            async (conn, tx, token) =>
+            {
+                var now = DateTimeOffset.UtcNow;
+                if (targetType == "message")
+                {
+                    await using var msgCmd = new NpgsqlCommand("""
+                        UPDATE communications.messages
+                        SET is_quarantined = CASE WHEN $2 = 'quarantine' THEN TRUE WHEN $2 = 'unquarantine' THEN FALSE ELSE is_quarantined END,
+                            deleted_at = CASE WHEN $2 = 'tombstone' THEN $3 ELSE deleted_at END,
+                            revision = revision + 1,
+                            change_seq = nextval('communications.message_change_seq'),
+                            updated_at = $3
+                        WHERE id = $1
+                        """, conn, tx);
+                    msgCmd.Parameters.AddWithValue(request.TargetId);
+                    msgCmd.Parameters.AddWithValue(action);
+                    msgCmd.Parameters.AddWithValue(now);
+                    if (await msgCmd.ExecuteNonQueryAsync(token) == 0)
+                        return ServiceResult<bool>.Fail(new ServiceError(ErrorKind.NotFound, "Target not found", "Message not found."));
+                }
+                else
+                {
+                    await using var koCmd = new NpgsqlCommand("""
+                        UPDATE knowledge.knowledge_objects
+                        SET is_quarantined = CASE WHEN $2 = 'quarantine' THEN TRUE WHEN $2 = 'unquarantine' THEN FALSE ELSE is_quarantined END,
+                            deleted_at = CASE WHEN $2 = 'tombstone' THEN $3 ELSE deleted_at END,
+                            revision = revision + 1,
+                            updated_at = $3
+                        WHERE id = $1 AND kind = $4
+                        """, conn, tx);
+                    koCmd.Parameters.AddWithValue(request.TargetId);
+                    koCmd.Parameters.AddWithValue(action);
+                    koCmd.Parameters.AddWithValue(now);
+                    koCmd.Parameters.AddWithValue(targetType);
+                    if (await koCmd.ExecuteNonQueryAsync(token) == 0)
+                        return ServiceResult<bool>.Fail(new ServiceError(ErrorKind.NotFound, "Target not found", $"{targetType} not found."));
+
+                    var tableName = targetType switch
+                    {
+                        "node" => "knowledge.nodes",
+                        "relationship" => "knowledge.relationships",
+                        "evidence" => "knowledge.evidence",
+                        _ => "knowledge.assessments"
+                    };
+                    await using var subCmd = new NpgsqlCommand($"""
+                        UPDATE {tableName}
+                        SET is_quarantined = CASE WHEN $2 = 'quarantine' THEN TRUE WHEN $2 = 'unquarantine' THEN FALSE ELSE is_quarantined END,
+                            deleted_at = CASE WHEN $2 = 'tombstone' THEN $3 ELSE deleted_at END,
+                            revision = revision + 1,
+                            updated_at = $3
+                        WHERE id = $1
+                        """, conn, tx);
+                    subCmd.Parameters.AddWithValue(request.TargetId);
+                    subCmd.Parameters.AddWithValue(action);
+                    subCmd.Parameters.AddWithValue(now);
+                    if (await subCmd.ExecuteNonQueryAsync(token) != 1)
+                        throw new InvalidOperationException("The knowledge object subtype is missing.");
+                }
+
+                await WriteAuditAsync(conn, tx, operatorId, action, targetType, request.TargetId.ToString(), request.Reason.Trim(), "{}", now, token);
+                return ServiceResult<bool>.Ok(true);
+            },
+            ct);
     }
 
     public async Task<ServiceResult<PagedResponse<OperatorAuditDto>>> ListAuditLogsAsync(string? cursor, int limit, CancellationToken ct)

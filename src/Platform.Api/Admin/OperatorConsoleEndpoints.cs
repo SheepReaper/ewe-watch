@@ -1,9 +1,8 @@
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
-using Microsoft.AspNetCore.OutputCaching;
+
 using Platform.Api.Auth;
-using Platform.Api.Endpoints;
 using Platform.Contracts;
 using Platform.Core;
 
@@ -135,12 +134,14 @@ public static class OperatorConsoleEndpoints
                           <td>
                             <form method="post" action="/admin/missions/{m.Id}/moderate" class="inline-form">
                               <input type="hidden" name="csrfToken" value="{E(op.CsrfToken)}" />
+                              <input type="hidden" name="idempotencyKey" value="{Guid.NewGuid():N}" />
                               <input type="hidden" name="action" value="{freezeAction}" />
                               <input name="reason" placeholder="Audit reason" required />
                               <button class="secondary" type="submit">{freezeBtn}</button>
                             </form>
                             <form method="post" action="/admin/missions/{m.Id}/moderate" class="inline-form">
                               <input type="hidden" name="csrfToken" value="{E(op.CsrfToken)}" />
+                              <input type="hidden" name="idempotencyKey" value="{Guid.NewGuid():N}" />
                               <input type="hidden" name="action" value="{closeAction}" />
                               <input name="reason" placeholder="Audit reason" required />
                               <button class="{closeBtnClass}" type="submit">{closeBtn}</button>
@@ -159,6 +160,7 @@ public static class OperatorConsoleEndpoints
                   <h3>Create New Mission</h3>
                   <form method="post" action="/admin/missions">
                     <input type="hidden" name="csrfToken" value="{E(op.CsrfToken)}" />
+                    <input type="hidden" name="idempotencyKey" value="{Guid.NewGuid():N}" />
                     <label>Title <input name="title" required /></label>
                     <label>Statement <textarea name="statement" rows="3" required></textarea></label>
                     <label>Scope <textarea name="scope" rows="3" required></textarea></label>
@@ -175,10 +177,14 @@ public static class OperatorConsoleEndpoints
             return AdminPage(http, op, "Missions", sb.ToString());
         }).AllowAnonymous();
 
-        admin.MapPost("/missions", static async (HttpContext http, IMissionService missionSvc, IOutputCacheStore outputCache, CancellationToken ct) =>
+        admin.MapPost("/missions", static async (HttpContext http, IMissionService missionSvc, CancellationToken ct) =>
         {
             var op = http.GetAuthenticatedOperator();
             var form = await http.Request.ReadFormAsync(ct);
+            var key = form["idempotencyKey"];
+            if (key.Count != 1 || !Idempotency.IsValidKey(key.ToString()))
+                return AdminPage(http, op, "Mission Creation Failed",
+                    "<div class=\"card\"><p>A valid idempotency key is required.</p><p><a href=\"/admin/missions\">Back</a></p></div>", 400);
 
             var tagsRaw = form["tags"].ToString();
             var tags = tagsRaw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -194,14 +200,15 @@ public static class OperatorConsoleEndpoints
                     form["evidenceExpectations"].ToString(),
                     tags,
                     ParseAllowIndexing(form) ?? true),
+                key.ToString(),
                 ct);
             if (!res.IsSuccess)
             {
                 return AdminPage(http, op, "Mission Creation Failed",
-                    $"<div class=\"card\"><p>{E(res.Error!.Title)}: {E(res.Error.Detail)}</p><p><a href=\"/admin/missions\">Back</a></p></div>", 400);
+                    $"<div class=\"card\"><p>{E(res.Error!.Title)}: {E(res.Error.Detail)}</p><p><a href=\"/admin/missions\">Back</a></p></div>",
+                    res.Error.Kind == ErrorKind.Conflict ? 409 : res.Error.Kind == ErrorKind.Forbidden ? 403 : 400);
             }
 
-            await outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
             return Results.Redirect($"/admin/missions/{res.Value!.Id}");
         }).AllowAnonymous();
 
@@ -233,6 +240,7 @@ public static class OperatorConsoleEndpoints
                   </p>
                   <form method="post" action="/admin/missions/{m.Id}">
                     <input type="hidden" name="csrfToken" value="{E(op.CsrfToken)}" />
+                    <input type="hidden" name="idempotencyKey" value="{Guid.NewGuid():N}" />
                     <input type="hidden" name="expectedRevision" value="{m.Revision}" />
                     <label>Title <input name="title" value="{E(m.Title)}" required /></label>
                     <label>Statement <textarea name="statement" rows="3" required>{E(m.Statement)}</textarea></label>
@@ -261,11 +269,15 @@ public static class OperatorConsoleEndpoints
             HttpContext http,
             Guid missionId,
             IMissionService missionSvc,
-            IOutputCacheStore outputCache,
             CancellationToken ct) =>
         {
             var op = http.GetAuthenticatedOperator();
             var form = await http.Request.ReadFormAsync(ct);
+
+            var key = form["idempotencyKey"];
+            if (key.Count != 1 || !Idempotency.IsValidKey(key.ToString()))
+                return AdminPage(http, op, "Mission Update Failed",
+                    $"<div class=\"card\"><p>A valid idempotency key is required.</p><p><a href=\"/admin/missions/{missionId}\">Back</a></p></div>", 400);
 
             if (!long.TryParse(form["expectedRevision"].ToString(), out var expectedRev))
             {
@@ -284,14 +296,14 @@ public static class OperatorConsoleEndpoints
                 ParseAllowIndexing(form));
 
             var res = await missionSvc.UpdateMissionByOperatorAsync(
-                op.OperatorId, missionId, expectedRev, req, form["reason"].ToString(), ct);
+                op.OperatorId, missionId, expectedRev, req, form["reason"].ToString(), key.ToString(), ct);
             if (!res.IsSuccess)
             {
                 return AdminPage(http, op, "Mission Update Failed",
-                    $"<div class=\"card\"><p>{E(res.Error!.Title)}: {E(res.Error.Detail)}</p><p><a href=\"/admin/missions/{missionId}\">Back</a></p></div>", 412);
+                    $"<div class=\"card\"><p>{E(res.Error!.Title)}: {E(res.Error.Detail)}</p><p><a href=\"/admin/missions/{missionId}\">Back</a></p></div>",
+                    MutationErrorStatus(res.Error.Kind));
             }
 
-            await outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
             return Results.Redirect($"/admin/missions/{missionId}");
         }).AllowAnonymous();
 
@@ -299,19 +311,26 @@ public static class OperatorConsoleEndpoints
             HttpContext http,
             Guid missionId,
             IMissionService missionSvc,
-            IOutputCacheStore outputCache,
             CancellationToken ct) =>
         {
             var op = http.GetAuthenticatedOperator();
             var form = await http.Request.ReadFormAsync(ct);
 
+            var key = form["idempotencyKey"];
+            if (key.Count != 1 || !Idempotency.IsValidKey(key.ToString()))
+                return AdminPage(http, op, "Mission Moderation Failed",
+                    "<div class=\"card\"><p>A valid idempotency key is required.</p><p><a href=\"/admin/missions\">Back</a></p></div>", 400);
+
             var res = await missionSvc.ModerateMissionAsync(
                 op.OperatorId,
                 missionId,
                 new OperatorMissionModerationRequest(form["action"].ToString(), form["reason"].ToString()),
+                key.ToString(),
                 ct);
-            if (!res.IsSuccess) return Results.BadRequest(res.Error!.Detail);
-            await outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
+            if (!res.IsSuccess)
+                return AdminPage(http, op, "Mission Moderation Failed",
+                    $"<div class=\"card\"><p>{E(res.Error!.Title)}: {E(res.Error.Detail)}</p><p><a href=\"/admin/missions\">Back</a></p></div>",
+                    MutationErrorStatus(res.Error.Kind));
             return Results.Redirect("/admin/missions");
         }).AllowAnonymous();
 
@@ -378,6 +397,7 @@ public static class OperatorConsoleEndpoints
         }).AllowAnonymous();
 
         admin.MapGet("/api/graph/search", static async (
+            HttpContext http,
             IKnowledgeService knowledge,
             IIdentityService idSvc,
             Guid? missionId,
@@ -388,7 +408,8 @@ public static class OperatorConsoleEndpoints
         {
 
             var nodesRes = await knowledge.SearchNodesAsync(missionId, type, semanticKey, null, null, null, Math.Clamp(limit ?? 25, 1, 50), ct);
-            if (!nodesRes.IsSuccess) return Results.BadRequest(nodesRes.Error!.Detail);
+            if (!nodesRes.IsSuccess) return Results.Problem(
+                detail: nodesRes.Error!.Detail, statusCode: StatusCodes.Status400BadRequest, instance: http.Request.Path);
 
             var nodes = nodesRes.Value!.Items.ToList();
             var nodeMap = nodes.ToDictionary(static n => n.Id);
@@ -494,6 +515,7 @@ public static class OperatorConsoleEndpoints
                           <td>
                             <form method="post" action="/admin/agents/{a.Id}/status">
                               <input type="hidden" name="csrfToken" value="{E(op.CsrfToken)}" />
+                              <input type="hidden" name="idempotencyKey" value="{Guid.NewGuid():N}" />
                               <input type="hidden" name="status" value="{nextStatus}" />
                               <input name="reason" placeholder="Audit reason" required />
                               <button class="{btnClass}" type="submit">{btnText}</button>
@@ -512,8 +534,16 @@ public static class OperatorConsoleEndpoints
             var op = http.GetAuthenticatedOperator();
             var form = await http.Request.ReadFormAsync(ct);
 
-            var res = await mod.SetAgentStatusAsync(op.OperatorId, id, new AgentStatusUpdateRequest(form["status"].ToString(), form["reason"].ToString()), ct);
-            if (!res.IsSuccess) return Results.BadRequest(res.Error!.Detail);
+            var key = form["idempotencyKey"];
+            if (key.Count != 1 || !Idempotency.IsValidKey(key.ToString()))
+                return AdminPage(http, op, "Agent Status Update Failed",
+                    "<div class=\"card\"><p>A valid idempotency key is required.</p><p><a href=\"/admin/agents\">Back</a></p></div>", 400);
+
+            var res = await mod.SetAgentStatusAsync(op.OperatorId, id, new AgentStatusUpdateRequest(form["status"].ToString(), form["reason"].ToString()), key.ToString(), ct);
+            if (!res.IsSuccess)
+                return AdminPage(http, op, "Agent Status Update Failed",
+                    $"<div class=\"card\"><p>{E(res.Error!.Title)}: {E(res.Error.Detail)}</p><p><a href=\"/admin/agents\">Back</a></p></div>",
+                    MutationErrorStatus(res.Error.Kind));
             return Results.Redirect("/admin/agents");
         }).AllowAnonymous();
 
@@ -617,6 +647,7 @@ public static class OperatorConsoleEndpoints
                           <td>
                             <form method="post" action="/admin/moderate">
                               <input type="hidden" name="csrfToken" value="{E(op.CsrfToken)}" />
+                              <input type="hidden" name="idempotencyKey" value="{Guid.NewGuid():N}" />
                               <input type="hidden" name="targetType" value="evidence" />
                               <input type="hidden" name="targetId" value="{ev.Id}" />
                               <input type="hidden" name="action" value="quarantine" />
@@ -662,6 +693,7 @@ public static class OperatorConsoleEndpoints
                           <td>
                             <form method="post" action="/admin/moderate">
                               <input type="hidden" name="csrfToken" value="{E(op.CsrfToken)}" />
+                              <input type="hidden" name="idempotencyKey" value="{Guid.NewGuid():N}" />
                               <input type="hidden" name="targetType" value="assessment" />
                               <input type="hidden" name="targetId" value="{a.Id}" />
                               <input type="hidden" name="action" value="quarantine" />
@@ -802,6 +834,7 @@ public static class OperatorConsoleEndpoints
                                 <summary class="moderate-trigger">Moderate</summary>
                                 <form method="post" action="/admin/moderate" class="moderate-form">
                                   <input type="hidden" name="csrfToken" value="{E(op.CsrfToken)}" />
+                                  <input type="hidden" name="idempotencyKey" value="{Guid.NewGuid():N}" />
                                   <input type="hidden" name="targetType" value="message" />
                                   <input type="hidden" name="targetId" value="{m.Id}" />
                                   <select name="action" aria-label="Moderation action">
@@ -828,10 +861,17 @@ public static class OperatorConsoleEndpoints
             var op = http.GetAuthenticatedOperator();
             var form = await http.Request.ReadFormAsync(ct);
             if (!Guid.TryParse(form["targetId"].ToString(), out var targetId)) return Results.BadRequest("Invalid targetId.");
+            var key = form["idempotencyKey"];
+            if (key.Count != 1 || !Idempotency.IsValidKey(key.ToString()))
+                return AdminPage(http, op, "Moderation Failed",
+                    "<div class=\"card\"><p>A valid idempotency key is required.</p><p><a href=\"/admin\">Back</a></p></div>", 400);
 
             var res = await mod.ModerateKnowledgeObjectAsync(op.OperatorId, new ModerationActionRequest(
-                form["targetType"].ToString(), targetId, form["action"].ToString(), form["reason"].ToString()), ct);
-            if (!res.IsSuccess) return Results.BadRequest(res.Error!.Detail);
+                form["targetType"].ToString(), targetId, form["action"].ToString(), form["reason"].ToString()), key.ToString(), ct);
+            if (!res.IsSuccess)
+                return AdminPage(http, op, "Moderation Failed",
+                    $"<div class=\"card\"><p>{E(res.Error!.Title)}: {E(res.Error.Detail)}</p><p><a href=\"/admin\">Back</a></p></div>",
+                    MutationErrorStatus(res.Error.Kind));
             return Results.Redirect("/admin/audit");
         }).AllowAnonymous();
 
@@ -864,6 +904,16 @@ public static class OperatorConsoleEndpoints
             return AdminPage(http, op, "Audit & Abuse Reports", sb.ToString());
         }).AllowAnonymous();
     }
+
+    private static int MutationErrorStatus(ErrorKind kind) => kind switch
+    {
+        ErrorKind.Validation => StatusCodes.Status400BadRequest,
+        ErrorKind.Forbidden => StatusCodes.Status403Forbidden,
+        ErrorKind.NotFound => StatusCodes.Status404NotFound,
+        ErrorKind.Conflict => StatusCodes.Status409Conflict,
+        ErrorKind.PreconditionFailed => StatusCodes.Status412PreconditionFailed,
+        _ => StatusCodes.Status500InternalServerError
+    };
 
     private static IResult AdminPage(HttpContext http, AuthenticatedOperator op, string title, string bodyHtml, int statusCode = 200)
     {

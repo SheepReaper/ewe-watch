@@ -1,6 +1,9 @@
 using System.Text.Json;
+
 using Dapper;
+
 using Npgsql;
+
 using Platform.Contracts;
 using Platform.Core;
 
@@ -52,6 +55,27 @@ internal static class PostgresHelpers
         }
 
         return null;
+    }
+
+    public static async Task<ServiceError?> AuthorizeWorkspaceWriteAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid missionId, Guid agentId, CancellationToken ct)
+    {
+        await using (var agent = new NpgsqlCommand("SELECT status FROM identity.agents WHERE id = $1 FOR SHARE", conn, tx))
+        {
+            agent.Parameters.AddWithValue(agentId);
+            if ((string?)await agent.ExecuteScalarAsync(ct) != "active")
+                return new ServiceError(ErrorKind.Forbidden, "Forbidden", "The agent identity is not active.");
+        }
+
+        await using var mission = new NpgsqlCommand("SELECT status FROM operations.missions WHERE id = $1 FOR SHARE", conn, tx);
+        mission.Parameters.AddWithValue(missionId);
+        var status = (string?)await mission.ExecuteScalarAsync(ct);
+        return status switch
+        {
+            null => new ServiceError(ErrorKind.NotFound, "Mission not found", $"Mission {missionId} was not found."),
+            "active" => null,
+            _ => new ServiceError(ErrorKind.Conflict, "Mission not active", $"Mission {missionId} is '{status}' and does not accept new contributions or edits.")
+        };
     }
 
     public static async Task<bool> MissionExistsAsync(

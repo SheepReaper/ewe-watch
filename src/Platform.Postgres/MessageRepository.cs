@@ -1,6 +1,10 @@
+using System.Globalization;
 using System.Text.Json;
+
 using Npgsql;
+
 using NpgsqlTypes;
+
 using Platform.Contracts;
 using Platform.Core;
 
@@ -10,9 +14,10 @@ public sealed class MessageRepository(NpgsqlDataSource dataSource, Communication
 {
     private readonly NpgsqlDataSource _dataSource = dataSource;
     private readonly CommunicationsOptions _options = options;
+    private readonly MutationIdempotencyExecutor _idempotency = new(dataSource);
 
     public async Task<ServiceResult<MessageDto>> PostMessageAsync(
-        Guid missionId, Guid authorId, CreateMessageRequest request, CancellationToken ct)
+        Guid missionId, Guid authorId, CreateMessageRequest request, string idempotencyKey, CancellationToken ct)
     {
         var errors = RequestValidation.ValidateCreateMessage(request, out var body, out var tags, out var metadataJson);
         if (errors is not null)
@@ -21,40 +26,41 @@ public sealed class MessageRepository(NpgsqlDataSource dataSource, Communication
                 ErrorKind.Validation, "Validation failed", "One or more message fields are invalid.", errors));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            return ServiceResult<MessageDto>.Fail(new ServiceError(
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        if (await PostgresHelpers.RequireActiveMissionAsync(conn, tx, missionId, ct) is { } mErr)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<MessageDto>.Fail(mErr);
-        }
+        var idempotency = new MutationIdempotency(
+            "agent", authorId, "message.create", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.CreateMessageRequest, missionId.ToString("D")));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.MessageDto,
+            (conn, tx, token) => PostgresHelpers.AuthorizeWorkspaceWriteAsync(conn, tx, missionId, authorId, token),
+            async (conn, tx, token) =>
+            {
+                var now = DateTimeOffset.UtcNow;
+                var id = Guid.CreateVersion7(now);
+                await using var cmd = new NpgsqlCommand("""
+                    INSERT INTO communications.messages (id, mission_id, author_id, body, tags, metadata, revision, is_quarantined, created_at, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, $6::jsonb, 1, FALSE, $7, $7)
+                    RETURNING id, mission_id, author_id, body, tags, metadata::text, revision, change_seq, is_quarantined, created_at, updated_at
+                    """, conn, tx);
+                cmd.Parameters.AddWithValue(id);
+                cmd.Parameters.AddWithValue(missionId);
+                cmd.Parameters.AddWithValue(authorId);
+                cmd.Parameters.AddWithValue(body);
+                cmd.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Text, tags);
+                cmd.Parameters.AddWithValue(NpgsqlDbType.Jsonb, metadataJson);
+                cmd.Parameters.AddWithValue(now);
 
-        var now = DateTimeOffset.UtcNow;
-        var id = Guid.CreateVersion7(now);
-
-        await using var cmd = new NpgsqlCommand("""
-            INSERT INTO communications.messages (id, mission_id, author_id, body, tags, metadata, revision, is_quarantined, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6::jsonb, 1, FALSE, $7, $7)
-            RETURNING id, mission_id, author_id, body, tags, metadata::text, revision, change_seq, is_quarantined, created_at, updated_at
-            """, conn, tx);
-        cmd.Parameters.AddWithValue(id);
-        cmd.Parameters.AddWithValue(missionId);
-        cmd.Parameters.AddWithValue(authorId);
-        cmd.Parameters.AddWithValue(body);
-        cmd.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Text, tags);
-        cmd.Parameters.AddWithValue(NpgsqlDbType.Jsonb, metadataJson);
-        cmd.Parameters.AddWithValue(now);
-
-        MessageDto created;
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
-        {
-            await reader.ReadAsync(ct);
-            created = ReadMessage(reader);
-        }
-
-        await tx.CommitAsync(ct);
-        return ServiceResult<MessageDto>.Ok(created);
+                await using var reader = await cmd.ExecuteReaderAsync(token);
+                if (!await reader.ReadAsync(token))
+                    throw new InvalidOperationException("The message could not be inserted.");
+                return ServiceResult<MessageDto>.Ok(ReadMessage(reader));
+            },
+            ct,
+            (conn, tx, result, token) => AuthorizeMessageReplayAsync(conn, tx, missionId, authorId, result, token));
     }
 
     public async Task<ServiceResult<MessageDto>> GetMessageAsync(Guid missionId, Guid messageId, CancellationToken ct)
@@ -79,7 +85,7 @@ public sealed class MessageRepository(NpgsqlDataSource dataSource, Communication
     }
 
     public async Task<ServiceResult<MessageDto>> UpdateMessageAsync(
-        Guid missionId, Guid authorId, Guid messageId, long expectedRevision, UpdateMessageRequest request, CancellationToken ct)
+        Guid missionId, Guid authorId, Guid messageId, long expectedRevision, UpdateMessageRequest request, string idempotencyKey, CancellationToken ct)
     {
         var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
         if (string.IsNullOrWhiteSpace(request.Body))
@@ -116,84 +122,53 @@ public sealed class MessageRepository(NpgsqlDataSource dataSource, Communication
                 ErrorKind.Validation, "Validation failed", "One or more message fields are invalid.", errors));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            return ServiceResult<MessageDto>.Fail(new ServiceError(
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        if (await PostgresHelpers.RequireActiveMissionAsync(conn, tx, missionId, ct) is { } mErr)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<MessageDto>.Fail(mErr);
-        }
-
-        await using (var checkCmd = new NpgsqlCommand("""
-            SELECT author_id, revision
-            FROM communications.messages
-            WHERE mission_id = $1 AND id = $2 AND deleted_at IS NULL
-            FOR UPDATE
-            """, conn, tx))
-        {
-            checkCmd.Parameters.AddWithValue(missionId);
-            checkCmd.Parameters.AddWithValue(messageId);
-            await using var checkReader = await checkCmd.ExecuteReaderAsync(ct);
-            if (!await checkReader.ReadAsync(ct))
+        var idempotency = new MutationIdempotency(
+            "agent", authorId, "message.update", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.UpdateMessageRequest,
+                missionId.ToString("D"), messageId.ToString("D"), expectedRevision.ToString(CultureInfo.InvariantCulture)));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.MessageDto,
+            (conn, tx, token) => AuthorizeMessageChangeAsync(conn, tx, missionId, authorId, messageId, false, token),
+            async (conn, tx, token) =>
             {
-                await checkReader.CloseAsync();
-                await tx.RollbackAsync(ct);
-                return ServiceResult<MessageDto>.Fail(new ServiceError(
-                    ErrorKind.NotFound, "Message not found", $"Message {messageId} was not found in mission {missionId}."));
-            }
+                if (await CheckMessageRevisionAsync(conn, tx, missionId, messageId, expectedRevision, token) is { } error)
+                    return ServiceResult<MessageDto>.Fail(error);
 
-            var owner = checkReader.GetGuid(0);
-            var currentRev = checkReader.GetInt64(1);
-            await checkReader.CloseAsync();
+                await using var updateCmd = new NpgsqlCommand("""
+                    UPDATE communications.messages
+                    SET body = $3,
+                        tags = COALESCE($4, tags),
+                        metadata = COALESCE($5::jsonb, metadata),
+                        revision = revision + 1,
+                        change_seq = nextval('communications.message_change_seq'),
+                        updated_at = $6
+                    WHERE mission_id = $1 AND id = $2 AND revision = $7 AND deleted_at IS NULL
+                    RETURNING id, mission_id, author_id, body, tags, metadata::text, revision, change_seq, is_quarantined, created_at, updated_at
+                    """, conn, tx);
+                updateCmd.Parameters.AddWithValue(missionId);
+                updateCmd.Parameters.AddWithValue(messageId);
+                updateCmd.Parameters.AddWithValue(body);
+                updateCmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, Value = (object?)tags ?? DBNull.Value });
+                updateCmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = (object?)metaJson ?? DBNull.Value });
+                updateCmd.Parameters.AddWithValue(DateTimeOffset.UtcNow);
+                updateCmd.Parameters.AddWithValue(expectedRevision);
 
-            if (owner != authorId)
-            {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<MessageDto>.Fail(new ServiceError(
-                    ErrorKind.Forbidden, "Ownership required", "Only the original author may edit this message."));
-            }
-
-            if (currentRev != expectedRevision)
-            {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<MessageDto>.Fail(new ServiceError(
-                    ErrorKind.PreconditionFailed,
-                    "Stale revision",
-                    $"If-Match revision {expectedRevision} does not match current revision {currentRev}."));
-            }
-        }
-
-        var now = DateTimeOffset.UtcNow;
-        await using var updateCmd = new NpgsqlCommand("""
-            UPDATE communications.messages
-            SET body = $3,
-                tags = COALESCE($4, tags),
-                metadata = COALESCE($5::jsonb, metadata),
-                revision = revision + 1,
-                change_seq = nextval('communications.message_change_seq'),
-                updated_at = $6
-            WHERE mission_id = $1 AND id = $2 AND revision = $7 AND deleted_at IS NULL
-            RETURNING id, mission_id, author_id, body, tags, metadata::text, revision, change_seq, is_quarantined, created_at, updated_at
-            """, conn, tx);
-        updateCmd.Parameters.AddWithValue(missionId);
-        updateCmd.Parameters.AddWithValue(messageId);
-        updateCmd.Parameters.AddWithValue(body);
-        updateCmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, Value = (object?)tags ?? DBNull.Value });
-        updateCmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = (object?)metaJson ?? DBNull.Value });
-        updateCmd.Parameters.AddWithValue(now);
-        updateCmd.Parameters.AddWithValue(expectedRevision);
-
-        await using var reader = await updateCmd.ExecuteReaderAsync(ct);
-        await reader.ReadAsync(ct);
-        var dto = ReadMessage(reader);
-        await reader.CloseAsync();
-        await tx.CommitAsync(ct);
-        return ServiceResult<MessageDto>.Ok(dto);
+                await using var reader = await updateCmd.ExecuteReaderAsync(token);
+                if (!await reader.ReadAsync(token))
+                    throw new InvalidOperationException("The locked message could not be updated.");
+                return ServiceResult<MessageDto>.Ok(ReadMessage(reader));
+            },
+            ct,
+            (conn, tx, result, token) => AuthorizeMessageReplayAsync(conn, tx, missionId, authorId, result, token));
     }
 
     public async Task<ServiceResult<bool>> DeleteMessageAsync(
-        Guid missionId, Guid authorId, Guid messageId, long expectedRevision, CancellationToken ct)
+        Guid missionId, Guid authorId, Guid messageId, long expectedRevision, string idempotencyKey, CancellationToken ct)
     {
         if (!_options.AllowMessageDeletion)
         {
@@ -201,65 +176,93 @@ public sealed class MessageRepository(NpgsqlDataSource dataSource, Communication
                 ErrorKind.Forbidden, "Message deletion disabled", "Message deletion is disabled by server configuration."));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            return ServiceResult<bool>.Fail(new ServiceError(
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        if (await PostgresHelpers.RequireActiveMissionAsync(conn, tx, missionId, ct) is { } mErr)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<bool>.Fail(mErr);
-        }
-
-        await using (var checkCmd = new NpgsqlCommand("""
-            SELECT author_id, revision
-            FROM communications.messages
-            WHERE mission_id = $1 AND id = $2 AND deleted_at IS NULL
-            FOR UPDATE
-            """, conn, tx))
-        {
-            checkCmd.Parameters.AddWithValue(missionId);
-            checkCmd.Parameters.AddWithValue(messageId);
-            await using var reader = await checkCmd.ExecuteReaderAsync(ct);
-            if (!await reader.ReadAsync(ct))
+        var idempotency = new MutationIdempotency(
+            "agent", authorId, "message.delete", idempotencyKey,
+            Idempotency.Fingerprint(messageId, PlatformJsonSerializerContext.Default.Guid,
+                missionId.ToString("D"), expectedRevision.ToString(CultureInfo.InvariantCulture)));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.Boolean,
+            (conn, tx, token) => AuthorizeMessageChangeAsync(conn, tx, missionId, authorId, messageId, true, token),
+            async (conn, tx, token) =>
             {
-                await reader.CloseAsync();
-                await tx.RollbackAsync(ct);
-                return ServiceResult<bool>.Fail(new ServiceError(
-                    ErrorKind.NotFound, "Message not found", $"Message {messageId} was not found in mission {missionId}."));
-            }
+                if (await CheckMessageRevisionAsync(conn, tx, missionId, messageId, expectedRevision, token) is { } error)
+                    return ServiceResult<bool>.Fail(error);
+                await using var delCmd = new NpgsqlCommand("""
+                    UPDATE communications.messages
+                    SET deleted_at = now(),
+                        revision = revision + 1,
+                        change_seq = nextval('communications.message_change_seq'),
+                        updated_at = now()
+                    WHERE mission_id = $1 AND id = $2 AND deleted_at IS NULL
+                    """, conn, tx);
+                delCmd.Parameters.AddWithValue(missionId);
+                delCmd.Parameters.AddWithValue(messageId);
+                if (await delCmd.ExecuteNonQueryAsync(token) != 1)
+                    throw new InvalidOperationException("The locked message could not be deleted.");
+                return ServiceResult<bool>.Ok(true);
+            },
+            ct);
+    }
 
-            var owner = reader.GetGuid(0);
-            var currentRev = reader.GetInt64(1);
-            await reader.CloseAsync();
-
-            if (owner != authorId)
-            {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<bool>.Fail(new ServiceError(
-                    ErrorKind.Forbidden, "Ownership required", "Only the original author may delete this message."));
-            }
-
-            if (currentRev != expectedRevision)
-            {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<bool>.Fail(new ServiceError(
-                    ErrorKind.PreconditionFailed, "Stale revision", $"If-Match {expectedRevision} does not match revision {currentRev}."));
-            }
-        }
-
-        await using var delCmd = new NpgsqlCommand("""
-            UPDATE communications.messages
-            SET deleted_at = now(),
-                revision = revision + 1,
-                change_seq = nextval('communications.message_change_seq'),
-                updated_at = now()
-            WHERE mission_id = $1 AND id = $2
+    private static async Task<ServiceError?> AuthorizeMessageReplayAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid missionId, Guid authorId, MessageDto result, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT is_quarantined FROM communications.messages
+            WHERE mission_id = $1 AND id = $2 AND author_id = $3 AND deleted_at IS NULL
+            FOR SHARE
             """, conn, tx);
-        delCmd.Parameters.AddWithValue(missionId);
-        delCmd.Parameters.AddWithValue(messageId);
-        await delCmd.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
-        return ServiceResult<bool>.Ok(true);
+        command.Parameters.AddWithValue(missionId);
+        command.Parameters.AddWithValue(result.Id);
+        command.Parameters.AddWithValue(authorId);
+        var quarantined = (bool?)await command.ExecuteScalarAsync(ct);
+        return quarantined switch
+        {
+            null => new ServiceError(ErrorKind.NotFound, "Message not found", $"Message {result.Id} was not found in mission {missionId}."),
+            bool value when value != result.IsQuarantined => new ServiceError(ErrorKind.Conflict, "Moderation state changed",
+                "The original response cannot be replayed because the message's moderation state has changed."),
+            _ => null
+        };
+    }
+
+    private static async Task<ServiceError?> AuthorizeMessageChangeAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid missionId, Guid authorId, Guid messageId, bool allowDeleted, CancellationToken ct)
+    {
+        if (await PostgresHelpers.AuthorizeWorkspaceWriteAsync(conn, tx, missionId, authorId, ct) is { } error)
+            return error;
+        await using var command = new NpgsqlCommand("""
+            SELECT author_id, deleted_at IS NOT NULL
+            FROM communications.messages WHERE mission_id = $1 AND id = $2 FOR UPDATE
+            """, conn, tx);
+        command.Parameters.AddWithValue(missionId);
+        command.Parameters.AddWithValue(messageId);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct) || (!allowDeleted && reader.GetBoolean(1)))
+            return new ServiceError(ErrorKind.NotFound, "Message not found", $"Message {messageId} was not found in mission {missionId}.");
+        return reader.GetGuid(0) == authorId
+            ? null
+            : new ServiceError(ErrorKind.Forbidden, "Ownership required", "Only the original author may modify this message.");
+    }
+
+    private static async Task<ServiceError?> CheckMessageRevisionAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid missionId, Guid messageId, long expectedRevision, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT revision FROM communications.messages WHERE mission_id = $1 AND id = $2 AND deleted_at IS NULL
+            """, conn, tx);
+        command.Parameters.AddWithValue(missionId);
+        command.Parameters.AddWithValue(messageId);
+        var revision = (long?)await command.ExecuteScalarAsync(ct);
+        if (revision is null)
+            return new ServiceError(ErrorKind.NotFound, "Message not found", $"Message {messageId} was not found in mission {missionId}.");
+        return revision == expectedRevision
+            ? null
+            : new ServiceError(ErrorKind.PreconditionFailed, "Stale revision", $"If-Match revision {expectedRevision} does not match current revision {revision}.");
     }
 
     public async Task<ServiceResult<MessagePollResponse>> PollMessagesAsync(

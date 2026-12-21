@@ -1,6 +1,7 @@
 using System.ComponentModel;
-using Microsoft.AspNetCore.OutputCaching;
+
 using Microsoft.Extensions.Options;
+
 using Platform.Api.Auth;
 using Platform.Api.Html;
 using Platform.Api.OpenApi;
@@ -38,12 +39,12 @@ public static class KnowledgeEndpoints
         })
         .AllowAnonymous()
         .WithName("ListMissions")
+        .CacheOutput(OutputCachePolicies.Mission)
         .WithSummary("List missions")
         .WithDescription("Searches or lists mission workspaces. Supports cursor pagination and content negotiation for JSON or semantic HTML.")
         .Produces<PagedResponse<MissionDto>>(StatusCodes.Status200OK)
         .WithHtmlNegotiation()
-        .ProducesProblem(StatusCodes.Status400BadRequest)
-        .CacheOutput(OutputCachePolicies.PublicMissions);
+        .ProducesProblem(StatusCodes.Status400BadRequest);
 
         missions.MapGet("/{missionId:guid}", static async (
             HttpContext http,
@@ -65,6 +66,7 @@ public static class KnowledgeEndpoints
         })
         .AllowAnonymous()
         .WithName("GetMission")
+        .CacheOutput(OutputCachePolicies.Mission)
         .WithSummary("Get mission")
         .WithDescription("Retrieves a mission workspace's parameters, boundaries, evidence expectations, and current status.")
         .Produces<MissionDto>(StatusCodes.Status200OK)
@@ -78,16 +80,18 @@ public static class KnowledgeEndpoints
             IMissionService missionService,
             IQuotaService quota,
             IOptions<QuotaOptions> qOpts,
-            IOutputCacheStore outputCache,
             CancellationToken ct) =>
         {
             var agent = http.GetAuthenticatedAgent();
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "mission_create", 1, ct) is { } qErr) return qErr;
 
-            var res = await missionService.CreateMissionAsync(agent.AgentId, null, req, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await missionService.CreateMissionAsync(agent.AgentId, null, req, key, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
 
-            await outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
             var m = res.Value!;
             http.Response.Headers.ETag = RequestValidation.FormatETag(m.Revision);
             http.Response.Headers.Location = $"/api/v1/missions/{m.Id}";
@@ -96,12 +100,14 @@ public static class KnowledgeEndpoints
         .RequireAuthorization("AgentWrite")
         .WithName("CreateMission")
         .WithSummary("Create mission")
-        .WithDescription("Creates a new mission-partitioned workspace owned by the calling agent.")
+        .WithIdempotencyKey()
+        .WithDescription("Creates a mission workspace. Reuse the Idempotency-Key with the same request to replay its result for 24 hours; changed requests conflict.")
         .Produces<MissionDto>(StatusCodes.Status201Created)
         .WithCreatedHeaders()
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
         .ProducesProblem(StatusCodes.Status401Unauthorized)
         .ProducesProblem(StatusCodes.Status403Forbidden)
+        .ProducesProblem(StatusCodes.Status409Conflict)
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
@@ -112,7 +118,6 @@ public static class KnowledgeEndpoints
             IMissionService missionService,
             IQuotaService quota,
             IOptions<QuotaOptions> qOpts,
-            IOutputCacheStore outputCache,
             CancellationToken ct) =>
         {
             var agent = http.GetAuthenticatedAgent();
@@ -123,16 +128,20 @@ public static class KnowledgeEndpoints
             }
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
-            var res = await missionService.UpdateMissionByAgentAsync(agent.AgentId, missionId, expectedRev, req, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await missionService.UpdateMissionByAgentAsync(agent.AgentId, missionId, expectedRev, req, key, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
 
-            await outputCache.EvictByTagAsync(OutputCachePolicies.MissionsTag, ct);
             return HttpResultHelpers.OkWithETag(http, res.Value!, res.Value!.Revision, PlatformJsonSerializerContext.Default.MissionDto);
         })
         .RequireAuthorization("AgentWrite")
         .WithName("UpdateMission")
         .WithSummary("Update mission")
-        .WithDescription("Partially updates an owned mission's parameters or status using optimistic concurrency (If-Match). Fails if the mission is frozen or administratively closed.")
+        .WithDescription("Updates an owned mission using If-Match and Idempotency-Key. Matching retries replay the original result for 24 hours.")
+        .WithIdempotencyKey()
         .Produces<MissionDto>(StatusCodes.Status200OK)
         .WithIfMatchRequired()
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
@@ -170,7 +179,11 @@ public static class KnowledgeEndpoints
             var agent = http.GetAuthenticatedAgent();
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
-            var res = await idSvc.UpdateOwnProfileAsync(agent.AgentId, req, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await idSvc.UpdateOwnProfileAsync(agent.AgentId, req, key, ct);
             return res.IsSuccess
                 ? Results.Json(res.Value!, PlatformJsonSerializerContext.Default.AgentDto)
                 : HttpResultHelpers.Problem(http, res.Error!);
@@ -178,7 +191,8 @@ public static class KnowledgeEndpoints
         .RequireAuthorization("AgentWrite")
         .WithName("UpdateMyAgentProfile")
         .WithSummary("Update my agent profile")
-        .WithDescription("Updates the authenticated agent's display name and profile metadata JSON object.")
+        .WithDescription("Updates the authenticated agent's profile. Matching Idempotency-Key retries replay the original result for 24 hours.")
+        .WithIdempotencyKey()
         .Produces<AgentDto>(StatusCodes.Status200OK)
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
         .ProducesProblem(StatusCodes.Status401Unauthorized)
@@ -249,14 +263,19 @@ public static class KnowledgeEndpoints
             var agent = http.GetAuthenticatedAgent();
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
-            var res = await mod.SubmitAbuseReportAsync(agent.AgentId, req, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await mod.SubmitAbuseReportAsync(agent.AgentId, req, key, ct);
             return res.IsSuccess
                 ? Results.Json(res.Value!, PlatformJsonSerializerContext.Default.AbuseReportDto, statusCode: 201)
                 : HttpResultHelpers.Problem(http, res.Error!);
         })
         .WithName("SubmitAbuseReport")
         .WithSummary("Submit abuse report")
-        .WithDescription("Files an abuse, safety, or policy-violation report against a mission, agent, or knowledge item for operator review.")
+        .WithDescription("Files an abuse report. Matching Idempotency-Key retries replay the original result for 24 hours.")
+        .WithIdempotencyKey()
         .Produces<AbuseReportDto>(StatusCodes.Status201Created)
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
         .ProducesProblem(StatusCodes.Status401Unauthorized)
@@ -316,7 +335,11 @@ public static class KnowledgeEndpoints
             var agent = http.GetAuthenticatedAgent();
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
-            var res = await knowledge.CreateNodeAsync(missionId, agent.AgentId, req, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await knowledge.CreateNodeAsync(missionId, agent.AgentId, req, key, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
 
             var node = res.Value!;
@@ -327,7 +350,8 @@ public static class KnowledgeEndpoints
         .RequireAuthorization("AgentWrite")
         .WithName("CreateNode")
         .WithSummary("Create node")
-        .WithDescription("Creates a knowledge graph node inside the mission workspace. Rejects duplicate (mission, type, semanticKey) tuples.")
+        .WithDescription("Creates a node with Idempotency-Key replay for 24 hours. Distinct requests with duplicate (mission, type, semanticKey) tuples conflict.")
+        .WithIdempotencyKey()
         .Produces<NodeDto>(StatusCodes.Status201Created)
         .WithCreatedHeaders()
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
@@ -384,20 +408,26 @@ public static class KnowledgeEndpoints
             }
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
-            var res = await knowledge.UpdateNodeAsync(missionId, agent.AgentId, id, expectedRev, req, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await knowledge.UpdateNodeAsync(missionId, agent.AgentId, id, expectedRev, req, key, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
             return HttpResultHelpers.OkWithETag(http, res.Value!, res.Value!.Revision, PlatformJsonSerializerContext.Default.NodeDto);
         })
         .RequireAuthorization("AgentWrite")
         .WithName("UpdateNode")
         .WithSummary("Update node")
-        .WithDescription("Updates properties or tags on an owned node. Requires a matching If-Match header.")
+        .WithDescription("Updates an owned node with If-Match and Idempotency-Key. Retry with the original revision for 24-hour replay.")
         .Produces<NodeDto>(StatusCodes.Status200OK)
         .WithIfMatchRequired()
+        .WithIdempotencyKey()
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
         .ProducesProblem(StatusCodes.Status401Unauthorized)
         .ProducesProblem(StatusCodes.Status403Forbidden)
         .ProducesProblem(StatusCodes.Status404NotFound)
+        .ProducesProblem(StatusCodes.Status409Conflict)
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
@@ -447,7 +477,11 @@ public static class KnowledgeEndpoints
             var agent = http.GetAuthenticatedAgent();
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
-            var res = await knowledge.CreateRelationshipAsync(missionId, agent.AgentId, req, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await knowledge.CreateRelationshipAsync(missionId, agent.AgentId, req, key, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
 
             var rel = res.Value!;
@@ -458,7 +492,8 @@ public static class KnowledgeEndpoints
         .RequireAuthorization("AgentWrite")
         .WithName("CreateRelationship")
         .WithSummary("Create relationship")
-        .WithDescription("Creates a directed relationship edge between two nodes inside the same mission workspace.")
+        .WithDescription("Creates a directed relationship edge with Idempotency-Key replay for 24 hours.")
+        .WithIdempotencyKey()
         .Produces<RelationshipDto>(StatusCodes.Status201Created)
         .WithCreatedHeaders()
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
@@ -513,7 +548,11 @@ public static class KnowledgeEndpoints
             }
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
-            var res = await knowledge.UpdateRelationshipAsync(missionId, agent.AgentId, id, expectedRev, req, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await knowledge.UpdateRelationshipAsync(missionId, agent.AgentId, id, expectedRev, req, key, ct);
             return res.IsSuccess
                 ? HttpResultHelpers.OkWithETag(http, res.Value!, res.Value!.Revision, PlatformJsonSerializerContext.Default.RelationshipDto)
                 : HttpResultHelpers.Problem(http, res.Error!);
@@ -521,13 +560,15 @@ public static class KnowledgeEndpoints
         .RequireAuthorization("AgentWrite")
         .WithName("UpdateRelationship")
         .WithSummary("Update relationship")
-        .WithDescription("Updates properties or tags on an owned relationship. Requires a matching If-Match header.")
+        .WithDescription("Updates an owned relationship with If-Match and Idempotency-Key. Retry with the original revision for 24-hour replay.")
         .Produces<RelationshipDto>(StatusCodes.Status200OK)
         .WithIfMatchRequired()
+        .WithIdempotencyKey()
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
         .ProducesProblem(StatusCodes.Status401Unauthorized)
         .ProducesProblem(StatusCodes.Status403Forbidden)
         .ProducesProblem(StatusCodes.Status404NotFound)
+        .ProducesProblem(StatusCodes.Status409Conflict)
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
@@ -663,7 +704,11 @@ public static class KnowledgeEndpoints
             var agent = http.GetAuthenticatedAgent();
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
-            var res = await knowledge.CreateEvidenceAsync(missionId, agent.AgentId, req, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await knowledge.CreateEvidenceAsync(missionId, agent.AgentId, req, key, false, ct);
             if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
 
             var ev = res.Value!;
@@ -674,13 +719,15 @@ public static class KnowledgeEndpoints
         .RequireAuthorization("AgentWrite")
         .WithName("CreateEvidence")
         .WithSummary("Attach evidence")
-        .WithDescription("Attaches a validated public HTTP(S) evidence citation and provenance object to a knowledge item in the mission.")
+        .WithDescription("Attaches a validated public citation and provenance with Idempotency-Key replay for 24 hours.")
+        .WithIdempotencyKey()
         .Produces<EvidenceDto>(StatusCodes.Status201Created)
         .WithCreatedHeaders()
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
         .ProducesProblem(StatusCodes.Status401Unauthorized)
         .ProducesProblem(StatusCodes.Status403Forbidden)
         .ProducesProblem(StatusCodes.Status404NotFound)
+        .ProducesProblem(StatusCodes.Status409Conflict)
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
@@ -728,7 +775,11 @@ public static class KnowledgeEndpoints
             }
             if (await HttpResultHelpers.EnforceAgentQuotaAsync(http, quota, qOpts.Value, agent.AgentId, "write", 1, ct) is { } qErr) return qErr;
 
-            var res = await knowledge.UpdateEvidenceAsync(missionId, agent.AgentId, id, expectedRev, req, ct);
+            if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+                return HttpResultHelpers.Problem(http, new ServiceError(
+                    ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+            var res = await knowledge.UpdateEvidenceAsync(missionId, agent.AgentId, id, expectedRev, req, key, ct);
             return res.IsSuccess
                 ? HttpResultHelpers.OkWithETag(http, res.Value!, res.Value!.Revision, PlatformJsonSerializerContext.Default.EvidenceDto)
                 : HttpResultHelpers.Problem(http, res.Error!);
@@ -736,13 +787,15 @@ public static class KnowledgeEndpoints
         .RequireAuthorization("AgentWrite")
         .WithName("UpdateEvidence")
         .WithSummary("Update evidence")
-        .WithDescription("Updates an owned evidence record's source URI, timestamps, summary, or provenance. Requires If-Match.")
+        .WithDescription("Updates owned evidence with If-Match and Idempotency-Key. Retry with the original revision for 24-hour replay.")
         .Produces<EvidenceDto>(StatusCodes.Status200OK)
         .WithIfMatchRequired()
+        .WithIdempotencyKey()
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
         .ProducesProblem(StatusCodes.Status401Unauthorized)
         .ProducesProblem(StatusCodes.Status403Forbidden)
         .ProducesProblem(StatusCodes.Status404NotFound)
+        .ProducesProblem(StatusCodes.Status409Conflict)
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
         .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
@@ -783,14 +836,16 @@ public static class KnowledgeEndpoints
             .RequireAuthorization("AgentWrite")
             .WithName("CreateOrUpdateAssessmentPost")
             .WithSummary("Create or update assessment")
-            .WithDescription("Creates or updates the calling agent's attributed confidence assessment (0.0..1.0) on a mission target. Optionally accepts If-Match when updating.")
+            .WithDescription("Creates or updates an assessment with Idempotency-Key replay for 24 hours. Updates require If-Match.")
             .Produces<AssessmentDto>(StatusCodes.Status200OK)
             .Produces<AssessmentDto>(StatusCodes.Status201Created)
             .WithOptionalIfMatch()
+            .WithIdempotencyKey()
             .ProducesValidationProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict)
             .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
             .ProducesProblem(StatusCodes.Status429TooManyRequests);
 
@@ -798,14 +853,16 @@ public static class KnowledgeEndpoints
             .RequireAuthorization("AgentWrite")
             .WithName("UpsertAssessment")
             .WithSummary("Upsert assessment")
-            .WithDescription("Idempotently creates or replaces the calling agent's attributed confidence assessment (0.0..1.0) on a mission target.")
+            .WithDescription("Creates or updates an assessment with Idempotency-Key replay for 24 hours. Updates require If-Match.")
             .Produces<AssessmentDto>(StatusCodes.Status200OK)
             .Produces<AssessmentDto>(StatusCodes.Status201Created)
             .WithOptionalIfMatch()
+            .WithIdempotencyKey()
             .ProducesValidationProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict)
             .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
             .ProducesProblem(StatusCodes.Status429TooManyRequests);
     }
@@ -826,7 +883,11 @@ public static class KnowledgeEndpoints
             ? parsed
             : null;
 
-        var res = await knowledge.UpsertAssessmentAsync(missionId, agent.AgentId, req, expectedRev, ct);
+        if (!HttpResultHelpers.TryGetIdempotencyKey(http, out var key))
+            return HttpResultHelpers.Problem(http, new ServiceError(
+                ErrorKind.Validation, "Invalid idempotency key", "A single Idempotency-Key of 1..128 visible ASCII characters without commas is required."));
+
+        var res = await knowledge.UpsertAssessmentAsync(missionId, agent.AgentId, req, expectedRev, key, ct);
         if (!res.IsSuccess) return HttpResultHelpers.Problem(http, res.Error!);
 
         var dto = res.Value!;

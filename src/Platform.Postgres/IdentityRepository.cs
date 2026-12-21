@@ -1,7 +1,9 @@
-using System.Text.Json;
 using Dapper;
+
 using Npgsql;
+
 using NpgsqlTypes;
+
 using Platform.Contracts;
 using Platform.Core;
 
@@ -10,6 +12,7 @@ namespace Platform.Postgres;
 public sealed class IdentityRepository(NpgsqlDataSource dataSource) : IIdentityService
 {
     private readonly NpgsqlDataSource _dataSource = dataSource;
+    private readonly MutationIdempotencyExecutor _idempotency = new(dataSource);
 
     internal sealed record AgentIdentityRow(Guid Id, string DisplayName, string Status);
 
@@ -157,7 +160,7 @@ public sealed class IdentityRepository(NpgsqlDataSource dataSource) : IIdentityS
         return ServiceResult<AgentDto>.Ok(ToAgentDto(row));
     }
 
-    public async Task<ServiceResult<AgentDto>> UpdateOwnProfileAsync(Guid agentId, UpdateAgentProfileRequest request, CancellationToken ct)
+    public async Task<ServiceResult<AgentDto>> UpdateOwnProfileAsync(Guid agentId, UpdateAgentProfileRequest request, string idempotencyKey, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(request.DisplayName))
         {
@@ -181,37 +184,57 @@ public sealed class IdentityRepository(NpgsqlDataSource dataSource) : IIdentityS
                 new Dictionary<string, string[]> { ["profile"] = [jsonErr!] }));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        var now = DateTimeOffset.UtcNow;
-        await using var cmd = new NpgsqlCommand("""
-            UPDATE identity.agents
-            SET display_name = $2,
-                profile_json = $3::jsonb,
-                updated_at = $4
-            WHERE id = $1
-            RETURNING id, display_name, profile_json::text, status, created_at, updated_at
-            """, conn);
-        cmd.Parameters.AddWithValue(agentId);
-        cmd.Parameters.AddWithValue(displayName);
-        cmd.Parameters.AddWithValue(NpgsqlDbType.Jsonb, profileJson);
-        cmd.Parameters.AddWithValue(now);
-
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct))
-        {
+        if (!Idempotency.IsValidKey(idempotencyKey))
             return ServiceResult<AgentDto>.Fail(new ServiceError(
-                ErrorKind.NotFound, "Agent not found", $"Agent {agentId} was not found."));
-        }
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        var id = reader.GetGuid(0);
-        return ServiceResult<AgentDto>.Ok(new AgentDto(
-            id,
-            reader.GetString(1),
-            PostgresHelpers.ParseJson(reader.GetString(2)),
-            reader.GetString(3),
-            reader.GetFieldValue<DateTimeOffset>(4),
-            reader.GetFieldValue<DateTimeOffset>(5),
-            PostgresHelpers.AgentLinks(id)));
+        var idempotency = new MutationIdempotency(
+            "agent", agentId, "agent.profile.update", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.UpdateAgentProfileRequest));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.AgentDto,
+            async (conn, tx, token) =>
+            {
+                await using var check = new NpgsqlCommand("SELECT status FROM identity.agents WHERE id = $1 FOR UPDATE", conn, tx);
+                check.Parameters.AddWithValue(agentId);
+                var status = (string?)await check.ExecuteScalarAsync(token);
+                return status switch
+                {
+                    null => new ServiceError(ErrorKind.NotFound, "Agent not found", $"Agent {agentId} was not found."),
+                    "active" => null,
+                    _ => new ServiceError(ErrorKind.Forbidden, "Forbidden", "The agent identity is not active.")
+                };
+            },
+            async (conn, tx, token) =>
+            {
+                await using var cmd = new NpgsqlCommand("""
+                    UPDATE identity.agents
+                    SET display_name = $2,
+                        profile_json = $3::jsonb,
+                        updated_at = $4
+                    WHERE id = $1
+                    RETURNING id, display_name, profile_json::text, status, created_at, updated_at
+                    """, conn, tx);
+                cmd.Parameters.AddWithValue(agentId);
+                cmd.Parameters.AddWithValue(displayName);
+                cmd.Parameters.AddWithValue(NpgsqlDbType.Jsonb, profileJson);
+                cmd.Parameters.AddWithValue(DateTimeOffset.UtcNow);
+
+                await using var reader = await cmd.ExecuteReaderAsync(token);
+                if (!await reader.ReadAsync(token))
+                    throw new InvalidOperationException("The locked agent could not be updated.");
+                var id = reader.GetGuid(0);
+                return ServiceResult<AgentDto>.Ok(new AgentDto(
+                    id,
+                    reader.GetString(1),
+                    PostgresHelpers.ParseJson(reader.GetString(2)),
+                    reader.GetString(3),
+                    reader.GetFieldValue<DateTimeOffset>(4),
+                    reader.GetFieldValue<DateTimeOffset>(5),
+                    PostgresHelpers.AgentLinks(id)));
+            },
+            ct);
     }
 
     public async Task<ServiceResult<PagedResponse<AgentDto>>> ListAgentsAsync(string? statusFilter, string? cursor, int limit, CancellationToken ct)

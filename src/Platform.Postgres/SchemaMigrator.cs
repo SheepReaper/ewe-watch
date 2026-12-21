@@ -1,7 +1,8 @@
-using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+
 using Dapper;
+
 using Npgsql;
 
 namespace Platform.Postgres;
@@ -9,7 +10,7 @@ namespace Platform.Postgres;
 public sealed class SchemaMigrator(NpgsqlDataSource dataSource)
 {
     private const long MigrationAdvisoryLockKey = 78349102001L;
-    public const int ExpectedSchemaVersion = 4;
+    public const int ExpectedSchemaVersion = 8;
 
     private readonly NpgsqlDataSource _dataSource = dataSource;
 

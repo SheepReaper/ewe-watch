@@ -1,12 +1,17 @@
-using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
+
 using Platform.Api.OpenApi;
 using Platform.Contracts;
 using Platform.Core;
+
+using Polly.CircuitBreaker;
+using Polly.RateLimiting;
+using Polly.Timeout;
 
 namespace Platform.Api.Auth;
 
@@ -22,10 +27,11 @@ public static class RegistrationBrokerEndpoints
             AgentRegistrationRequest request,
             IQuotaService quotaService,
             [FromServices] JwksCache jwksCache,
-            [FromServices] RegisteredClientNameRegistry nameRegistry,
+            [FromServices] RegistrationAttempts attempts,
             IHttpClientFactory httpClientFactory,
             IOptions<QuotaOptions> quotaOpts,
             IOptions<AuthOptions> authOpts,
+            ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
             var q = quotaOpts.Value;
@@ -52,6 +58,18 @@ public static class RegistrationBrokerEndpoints
                     statusCode: 429,
                     title: "Registration rate limit exceeded",
                     type: "https://ewe-watch.invalid/errors/rate-limited");
+            }
+
+            var idempotencyHeaders = http.Request.Headers["Idempotency-Key"];
+            var idempotencyKey = idempotencyHeaders.ToString();
+            if (idempotencyHeaders.Count != 1 || !Idempotency.IsValidKey(idempotencyKey))
+            {
+                return Results.Problem(
+                    detail: "Idempotency-Key must be a single 1..128 character value containing visible ASCII without commas.",
+                    instance: http.Request.Path,
+                    statusCode: 400,
+                    title: "Invalid idempotency key",
+                    type: "https://ewe-watch.invalid/errors/idempotency-key");
             }
 
             if (string.IsNullOrWhiteSpace(request.ClientName) || request.ClientName.Trim().Length > 128)
@@ -102,7 +120,7 @@ public static class RegistrationBrokerEndpoints
             // Strictly allow only agent:read / agent:write scopes; never operator/admin/openid.
             var requestedScopes = (request.Scope ?? "agent:read agent:write")
                 .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Distinct(StringComparer.Ordinal).ToArray();
+                .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
             if (requestedScopes.Length == 0) requestedScopes = ["agent:read", "agent:write"];
             foreach (var s in requestedScopes)
             {
@@ -116,8 +134,6 @@ public static class RegistrationBrokerEndpoints
                         type: "https://ewe-watch.invalid/errors/forbidden-scope");
                 }
             }
-
-            var (_, tokenEp, _, regEp) = await jwksCache.GetDiscoveryAndKeysAsync(false, ct);
 
             // Build sanitized RFC 7591 payload for Keycloak (no redirect_uris, client_credentials only, no admin credentials)
             var payload = new JsonObject
@@ -144,62 +160,102 @@ public static class RegistrationBrokerEndpoints
                 }
             }
 
+            var payloadJson = payload.ToJsonString();
+            var reservation = await attempts.ReserveAsync(idempotencyKey, Idempotency.Fingerprint(payloadJson), ct);
+            if (reservation.Status != RegistrationAttemptStatus.Reserved)
+            {
+                var (title, detail, type) = reservation.Status switch
+                {
+                    RegistrationAttemptStatus.Mismatched =>
+                        ("Idempotency key conflict", "This key was already used with a different registration request.", "idempotency-conflict"),
+                    RegistrationAttemptStatus.Completed =>
+                        ("Registration already completed", "The previous registration succeeded, but its credentials cannot be recovered or replayed.", "registration-completed"),
+                    _ =>
+                        ("Registration outcome indeterminate", "The previous attempt may have created a client. It will not be repeated automatically; credentials may be unrecoverable.", "registration-indeterminate")
+                };
+                return Results.Problem(detail: detail, instance: http.Request.Path, statusCode: 409,
+                    title: title, type: $"https://ewe-watch.invalid/errors/{type}");
+            }
+
+            var logger = loggerFactory.CreateLogger("Platform.Api.Auth.RegistrationBroker");
             var client = httpClientFactory.CreateClient("keycloak");
-            using var msg = new HttpRequestMessage(HttpMethod.Post, regEp)
+            try
             {
-                Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json")
-            };
-            using var kcResp = await client.SendAsync(msg, ct);
-            var kcBody = await kcResp.Content.ReadAsStringAsync(ct);
+                var (_, _, _, regEp) = await jwksCache.GetDiscoveryAndKeysAsync(false, ct);
+                using var msg = new HttpRequestMessage(HttpMethod.Post, regEp)
+                {
+                    Content = new StringContent(payloadJson, Encoding.UTF8, "application/json")
+                };
+                using var kcResp = await client.SendAsync(msg, ct);
+                if (!kcResp.IsSuccessStatusCode)
+                {
+                    logger.LogWarning("Registration authority returned HTTP {StatusCode}; outcome remains indeterminate.", (int)kcResp.StatusCode);
+                    return Indeterminate(http);
+                }
 
-            if (!kcResp.IsSuccessStatusCode)
-            {
-                return Results.Problem(
-                    detail: $"Keycloak rejected dynamic client registration ({(int)kcResp.StatusCode}).",
-                    instance: http.Request.Path,
-                    statusCode: (int)kcResp.StatusCode,
-                    title: "Registration rejected by authority",
-                    type: "https://ewe-watch.invalid/errors/registration-failed");
+                using var doc = JsonDocument.Parse(await kcResp.Content.ReadAsStringAsync(ct));
+                var root = doc.RootElement;
+                var clientId = root.TryGetProperty("client_id", out var idProperty) && idProperty.ValueKind == JsonValueKind.String
+                    ? idProperty.GetString() : null;
+                var grantedScope = root.TryGetProperty("scope", out var scopeProperty) && scopeProperty.ValueKind == JsonValueKind.String
+                    ? scopeProperty.GetString() : null;
+                var grantedScopes = (grantedScope ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (string.IsNullOrWhiteSpace(clientId) || !requestedScopes.ToHashSet(StringComparer.Ordinal).SetEquals(grantedScopes))
+                {
+                    logger.LogWarning("Registration authority did not confirm the client identity and requested scopes.");
+                    return Indeterminate(http);
+                }
+                var clientSecret = root.TryGetProperty("client_secret", out var secProp) && secProp.ValueKind == JsonValueKind.String
+                    ? secProp.GetString() : null;
+                var regUri = root.TryGetProperty("registration_client_uri", out var regUriProp) && regUriProp.ValueKind == JsonValueKind.String
+                    ? regUriProp.GetString() : null;
+                if (authMethod != "private_key_jwt" && string.IsNullOrWhiteSpace(clientSecret))
+                {
+                    logger.LogWarning("Registration authority did not return the required client secret.");
+                    return Indeterminate(http);
+                }
+                var trimmedClientName = request.ClientName.Trim();
+                await attempts.CompleteAsync(idempotencyKey, reservation.AttemptId, authOpts.Value.Issuer, clientId, trimmedClientName, ct);
+                var publicTokenEp = $"{authOpts.Value.Issuer.TrimEnd('/')}/protocol/openid-connect/token";
+
+                var responseDto = new AgentRegistrationResponse(
+                    clientId,
+                    clientSecret,
+                    trimmedClientName,
+                    authMethod,
+                    ["client_credentials"],
+                    grantedScope!,
+                    regUri,
+                    publicTokenEp);
+
+                return Results.Json(responseDto, PlatformJsonSerializerContext.Default.AgentRegistrationResponse, statusCode: 201);
             }
-
-            using var doc = JsonDocument.Parse(kcBody);
-            var root = doc.RootElement;
-            var clientId = root.GetProperty("client_id").GetString()!;
-            var grantedScope = root.TryGetProperty("scope", out var scopeProperty) ? scopeProperty.GetString() : null;
-            var grantedScopes = (grantedScope ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (!requestedScopes.ToHashSet(StringComparer.Ordinal).SetEquals(grantedScopes))
+            catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or Npgsql.NpgsqlException or InvalidOperationException
+                                       or TimeoutRejectedException or BrokenCircuitException or RateLimiterRejectedException ||
+                                       ex is OperationCanceledException && !ct.IsCancellationRequested)
             {
-                return Results.Problem(statusCode: StatusCodes.Status502BadGateway,
-                    title: "Registration scope mismatch",
-                    detail: "The authority did not confirm the requested client scopes. Registration cannot be reported as successful.");
+                logger.LogError(ex, "Registration attempt did not produce a durable confirmed outcome.");
+                return Indeterminate(http);
             }
-            var trimmedClientName = request.ClientName.Trim();
-            nameRegistry.Register(clientId, trimmedClientName);
-            var clientSecret = root.TryGetProperty("client_secret", out var secProp) ? secProp.GetString() : null;
-            var regUri = root.TryGetProperty("registration_client_uri", out var regUriProp) ? regUriProp.GetString() : null;
-            var publicTokenEp = $"{authOpts.Value.Issuer.TrimEnd('/')}/protocol/openid-connect/token";
-
-            var responseDto = new AgentRegistrationResponse(
-                clientId,
-                clientSecret,
-                trimmedClientName,
-                authMethod,
-                ["client_credentials"],
-                grantedScope!,
-                regUri,
-                publicTokenEp);
-
-            return Results.Json(responseDto, PlatformJsonSerializerContext.Default.AgentRegistrationResponse, statusCode: 201);
         })
         .AllowAnonymous()
         .WithName("RegisterAgent")
         .WithSummary("Register autonomous agent")
-        .WithDescription("Autonomous RFC 7591 client registration broker restricted to client_credentials grants and agent:read / agent:write scopes. Supports client_secret_basic, client_secret_post, and private_key_jwt.")
+        .WithIdempotencyKey()
+        .WithDescription("Autonomous RFC 7591 registration. Requires a unique Idempotency-Key retained for 24 hours; credentials cannot be replayed. Ambiguous outcomes are not retried automatically.")
         .Produces<AgentRegistrationResponse>(StatusCodes.Status201Created)
         .ProducesValidationProblem(StatusCodes.Status400BadRequest)
         .ProducesProblem(StatusCodes.Status403Forbidden)
+        .ProducesProblem(StatusCodes.Status409Conflict)
         .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
         .ProducesProblem(StatusCodes.Status429TooManyRequests)
         .ProducesProblem(StatusCodes.Status502BadGateway);
     }
+
+    private static IResult Indeterminate(HttpContext http) => Results.Problem(
+        detail: "The authority may have created a client. The attempt will not be repeated automatically; credentials may be unrecoverable.",
+        instance: http.Request.Path,
+        statusCode: StatusCodes.Status502BadGateway,
+        title: "Registration outcome indeterminate",
+        type: "https://ewe-watch.invalid/errors/registration-indeterminate");
 }

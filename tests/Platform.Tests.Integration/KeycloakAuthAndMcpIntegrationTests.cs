@@ -4,49 +4,35 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using DotNet.Testcontainers.Builders;
-using DotNet.Testcontainers.Containers;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using Npgsql;
 using Platform.Contracts;
 using Platform.Postgres;
-using Testcontainers.PostgreSql;
+using Platform.Tests.Shared;
 using Xunit;
 
 namespace Platform.Tests.Integration;
 
 public sealed class KeycloakPlatformFixture : IAsyncLifetime
 {
-    public PostgreSqlContainer PgContainer { get; } = new PostgreSqlBuilder("postgres:18-alpine")
-        .WithDatabase("ewewatch")
-        .WithUsername("postgres")
-        .WithPassword("postgres-test-pw")
-        .Build();
+    public DockerTestContainer PgContainer { get; } = DockerTestContainer.PostgreSql("postgres-test-pw");
 
-    public IContainer KcContainer { get; private set; } = null!;
+    public DockerTestContainer KcContainer { get; private set; } = null!;
     public string KeycloakBaseUrl { get; private set; } = null!;
     public string RealmIssuer => $"{KeycloakBaseUrl}/realms/ewe-watch";
-    public WebApplicationFactory<Program> Factory { get; private set; } = null!;
+    public TestApplicationFactory Factory { get; private set; } = null!;
     public NpgsqlDataSource DataSource { get; private set; } = null!;
 
     public async ValueTask InitializeAsync()
     {
-        var realmPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "deploy", "keycloak", "ewe-watch-realm.json"));
+        var realmPath = Path.Combine(AppContext.BaseDirectory, "ewe-watch-realm.json");
         Assert.True(File.Exists(realmPath), $"Realm JSON not found at {realmPath}");
 
-        KcContainer = new ContainerBuilder("quay.io/keycloak/keycloak:26.5.0")
-            .WithEnvironment("KC_BOOTSTRAP_ADMIN_USERNAME", "admin")
-            .WithEnvironment("KC_BOOTSTRAP_ADMIN_PASSWORD", "admin")
-            .WithEnvironment("KC_HTTP_RELATIVE_PATH", "/auth")
-            .WithCommand("start-dev", "--import-realm")
-            .WithBindMount(realmPath, "/opt/keycloak/data/import/ewe-watch-realm.json")
-            .WithPortBinding(8080, true)
-            .WithWaitStrategy(Wait.ForUnixContainer().UntilHttpRequestIsSucceeded(r => r.ForPort(8080).ForPath("/auth/realms/ewe-watch/.well-known/openid-configuration")))
-            .Build();
+        KcContainer = DockerTestContainer.Keycloak(realmPath);
 
         await Task.WhenAll(PgContainer.StartAsync(), KcContainer.StartAsync());
 
@@ -57,7 +43,7 @@ public sealed class KeycloakPlatformFixture : IAsyncLifetime
         var kcPort = KcContainer.GetMappedPublicPort(8080);
         KeycloakBaseUrl = $"http://{KcContainer.Hostname}:{kcPort}/auth";
 
-        Factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        Factory = new TestApplicationFactory().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment("Development");
             builder.ConfigureAppConfiguration((_, cfg) =>
@@ -69,7 +55,8 @@ public sealed class KeycloakPlatformFixture : IAsyncLifetime
                     ["Auth:Issuer"] = RealmIssuer,
                     ["Auth:KeycloakInternalBaseUrl"] = KeycloakBaseUrl,
                     ["Auth:RequireHttpsMetadata"] = "false",
-                    ["Auth:EnableDPoP"] = "true"
+                    ["Auth:EnableDPoP"] = "true",
+                    ["Quotas:RegistrationPerWindow"] = "200"
                 });
             });
         });
@@ -315,8 +302,8 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
                     Assert.False(string.IsNullOrWhiteSpace(description));
 
                     var opTags = op.GetProperty("tags").EnumerateArray().Select(static e => e.GetString()!).ToArray();
-                    Assert.Single(opTags);
-                    Assert.Contains(opTags[0], expectedTags);
+                    var item = Assert.Single(opTags);
+                    Assert.Contains(item, expectedTags);
 
                     var responses = op.GetProperty("responses");
                     Assert.Contains(responses.EnumerateObject(), static r => r.Name.StartsWith("2", StringComparison.Ordinal));
@@ -347,6 +334,37 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
             }
             Assert.True(patchNodeResponses.GetProperty("200").GetProperty("headers").TryGetProperty("ETag", out _));
             Assert.True(patchNodeResponses.GetProperty("429").GetProperty("headers").TryGetProperty("Retry-After", out _));
+
+            foreach (var (path, method) in new[]
+            {
+                ("/api/v1/missions/{missionId}/nodes", "post"),
+                ("/api/v1/missions/{missionId}/nodes/{id}", "patch"),
+                ("/api/v1/missions/{missionId}/relationships", "post"),
+                ("/api/v1/missions/{missionId}/relationships/{id}", "patch"),
+                ("/api/v1/missions/{missionId}/evidence", "post"),
+                ("/api/v1/missions/{missionId}/evidence/{id}", "patch"),
+                ("/api/v1/missions/{missionId}/assessments", "post"),
+                ("/api/v1/missions/{missionId}/assessments", "put")
+            })
+            {
+                var operation = root.GetProperty("paths").GetProperty(path).GetProperty(method);
+                var idempotencyKey = operation.GetProperty("parameters").EnumerateArray()
+                    .Single(static p => p.GetProperty("name").GetString() == "Idempotency-Key" && p.GetProperty("in").GetString() == "header");
+                Assert.True(idempotencyKey.GetProperty("required").GetBoolean());
+            }
+
+            var patchMissionOp = root.GetProperty("paths").GetProperty("/api/v1/missions/{missionId}").GetProperty("patch");
+            var keyParam = patchMissionOp.GetProperty("parameters").EnumerateArray()
+                .Single(static p => p.GetProperty("name").GetString() == "Idempotency-Key" && p.GetProperty("in").GetString() == "header");
+            Assert.True(keyParam.GetProperty("required").GetBoolean());
+            var profilePatchOp = root.GetProperty("paths").GetProperty("/api/v1/agents/me").GetProperty("patch");
+            var profileKey = profilePatchOp.GetProperty("parameters").EnumerateArray()
+                .Single(static p => p.GetProperty("name").GetString() == "Idempotency-Key" && p.GetProperty("in").GetString() == "header");
+            Assert.True(profileKey.GetProperty("required").GetBoolean());
+            var postMessageOp = root.GetProperty("paths").GetProperty("/api/v1/missions/{missionId}/messages").GetProperty("post");
+            var messageKey = postMessageOp.GetProperty("parameters").EnumerateArray()
+                .Single(static p => p.GetProperty("name").GetString() == "Idempotency-Key" && p.GetProperty("in").GetString() == "header");
+            Assert.True(messageKey.GetProperty("required").GetBoolean());
 
             var getMissionOp = root.GetProperty("paths").GetProperty("/api/v1/missions/{missionId}").GetProperty("get");
             var ifNoneMatchParam = getMissionOp.GetProperty("parameters").EnumerateArray()
@@ -383,13 +401,13 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         using var kcHttp = new HttpClient();
 
         // 1. Reject privileged scope on registration
-        var badReg = await apiClient.PostAsJsonAsync("/api/v1/auth/register",
+        var badReg = await apiClient.PostRegistrationAsync("/api/v1/auth/register",
             new AgentRegistrationRequest("bad-agent", "client_secret_basic", Scope: "operator"),
             PlatformJsonSerializerContext.Default.AgentRegistrationRequest);
         Assert.Equal(HttpStatusCode.Forbidden, badReg.StatusCode);
 
         // 2. Register via client_secret_basic
-        var regResp = await apiClient.PostAsJsonAsync("/api/v1/auth/register",
+        var regResp = await apiClient.PostRegistrationAsync("/api/v1/auth/register",
             new AgentRegistrationRequest("test-agent-secret", "client_secret_basic", Scope: "agent:read agent:write"),
             PlatformJsonSerializerContext.Default.AgentRegistrationRequest);
         Assert.Equal(HttpStatusCode.Created, regResp.StatusCode);
@@ -432,16 +450,14 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         using var rsa = RSA.Create(2048);
         var rsaKey = new RsaSecurityKey(rsa) { KeyId = "agent-key-1" };
         var jwk = JsonWebKeyConverter.ConvertFromRSASecurityKey(rsaKey);
-        var jwksJson = JsonSerializer.Serialize(new
+        var jwksJson = new JsonObject
         {
-            keys = new[]
-            {
-                new { kty = jwk.Kty, kid = jwk.Kid, use = "sig", alg = "RS256", n = jwk.N, e = jwk.E }
-            }
-        });
+            ["keys"] = new JsonArray(
+                new JsonObject { ["kty"] = jwk.Kty, ["kid"] = jwk.Kid, ["use"] = "sig", ["alg"] = "RS256", ["n"] = jwk.N, ["e"] = jwk.E })
+        }.ToJsonString();
         using var jwksElemDoc = JsonDocument.Parse(jwksJson);
 
-        var pkRegResp = await apiClient.PostAsJsonAsync("/api/v1/auth/register",
+        var pkRegResp = await apiClient.PostRegistrationAsync("/api/v1/auth/register",
             new AgentRegistrationRequest("test-agent-pkjwt", "private_key_jwt", jwksElemDoc.RootElement.Clone(), null, "agent:read agent:write"),
             PlatformJsonSerializerContext.Default.AgentRegistrationRequest);
         Assert.Equal(HttpStatusCode.Created, pkRegResp.StatusCode);
@@ -507,7 +523,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         using var apiClient = _fx.Factory.CreateClient();
         using var kcHttp = new HttpClient();
 
-        var regResp = await apiClient.PostAsJsonAsync("/api/v1/auth/register",
+        var regResp = await apiClient.PostRegistrationAsync("/api/v1/auth/register",
             new AgentRegistrationRequest("dpop-agent", "client_secret_basic"),
             PlatformJsonSerializerContext.Default.AgentRegistrationRequest);
         var reg = await regResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.AgentRegistrationResponse);
@@ -572,7 +588,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.Contains("resource_metadata=", unauthMcp.Headers.WwwAuthenticate.ToString());
 
         // Register & get token
-        var regResp = await apiClient.PostAsJsonAsync("/api/v1/auth/register",
+        var regResp = await apiClient.PostRegistrationAsync("/api/v1/auth/register",
             new AgentRegistrationRequest("mcp-agent", "client_secret_basic"),
             PlatformJsonSerializerContext.Default.AgentRegistrationRequest);
         var reg = await regResp.Content.ReadFromJsonAsync(PlatformJsonSerializerContext.Default.AgentRegistrationResponse);
@@ -596,7 +612,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.Contains("poll_messages", listText);
 
         // Create mission via MCP
-        var createMissionCall = """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_mission","arguments":{"title":"MCP Subsea Cable Topology","statement":"Map public subsea cables.","scope":"TeleGeography public registry","boundaries":"Public info only","evidenceExpectations":"Public HTTPS URIs","tags":["subsea"]}}}""";
+        var createMissionCall = $$$$"""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_mission","arguments":{"title":"MCP Subsea Cable Topology","statement":"Map public subsea cables.","scope":"TeleGeography public registry","boundaries":"Public info only","evidenceExpectations":"Public HTTPS URIs","tags":["subsea"],"idempotencyKey":"{{{{Guid.NewGuid():N}}}}"}}}""";
         var cmResp = await SendMcpAsync(apiClient, token, sessionId, createMissionCall);
         var cmText = await cmResp.Content.ReadAsStringAsync();
         Assert.Equal(HttpStatusCode.OK, cmResp.StatusCode);
@@ -606,7 +622,9 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         var missionId = missionIdMatch.Value;
 
         // Call create_node inside the new mission via MCP
-        var createCall = """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_node","arguments":{"missionId":"__MISSION__","type":"cable","semanticKey":"MCP-Subsea-1","tags":["subsea"]}}}""".Replace("__MISSION__", missionId, StringComparison.Ordinal);
+        var createCall = """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_node","arguments":{"missionId":"__MISSION__","type":"cable","semanticKey":"MCP-Subsea-1","tags":["subsea"],"idempotencyKey":"__KEY__"}}}"""
+            .Replace("__MISSION__", missionId, StringComparison.Ordinal)
+            .Replace("__KEY__", Guid.NewGuid().ToString("N"), StringComparison.Ordinal);
         var createResp = await SendMcpAsync(apiClient, token, sessionId, createCall);
         var createText = await createResp.Content.ReadAsStringAsync();
         Assert.Equal(HttpStatusCode.OK, createResp.StatusCode);
@@ -626,7 +644,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         using var kcHttp = new HttpClient();
 
         // 1. Unauthenticated endpoint: empty client_name triggers DataAnnotations validation
-        using var badRegResp = await apiClient.PostAsJsonAsync(
+        using var badRegResp = await apiClient.PostRegistrationAsync(
             "/api/v1/auth/register",
             new AgentRegistrationRequest("", "client_secret_post"),
             PlatformJsonSerializerContext.Default.AgentRegistrationRequest);
@@ -639,7 +657,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         }
 
         // Register a valid agent + create a mission to exercise authenticated workspace validation
-        using var regResp = await apiClient.PostAsJsonAsync(
+        using var regResp = await apiClient.PostRegistrationAsync(
             "/api/v1/auth/register",
             new AgentRegistrationRequest("validation-test-agent", "client_secret_post"),
             PlatformJsonSerializerContext.Default.AgentRegistrationRequest);
@@ -648,7 +666,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         var token = await FetchClientCredentialsTokenAsync(kcHttp, $"{_fx.RealmIssuer}/protocol/openid-connect/token", reg!.ClientId, reg.ClientSecret!);
         apiClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
 
-        using var badMissionResp = await apiClient.PostAsJsonAsync(
+        using var badMissionResp = await apiClient.PostMissionAsync(
             "/api/v1/missions",
             new CreateMissionRequest("", "Stmt", "Scope", "Bounds", "Evid"),
             PlatformJsonSerializerContext.Default.CreateMissionRequest);
@@ -659,12 +677,12 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
             Assert.True(doc.RootElement.TryGetProperty("errors", out var errs) && errs.EnumerateObject().Any());
         }
 
-        // Warm public output caches before creating a new mission to prove 'missions' tag eviction
+        // Read public mission listings before creating a mission.
         _ = await apiClient.GetStringAsync("/");
         _ = await apiClient.GetStringAsync("/api/v1/missions");
         _ = await apiClient.GetStringAsync("/sitemap.xml");
 
-        using var goodMissionResp = await apiClient.PostAsJsonAsync(
+        using var goodMissionResp = await apiClient.PostMissionAsync(
             "/api/v1/missions",
             new CreateMissionRequest("Validation Mission", "Statement", "Scope", "Bounds", "Evidence"),
             PlatformJsonSerializerContext.Default.CreateMissionRequest);
@@ -677,7 +695,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         Assert.Contains(missionId.ToString(), await apiClient.GetStringAsync("/sitemap.xml"));
 
         // 1b. Unlisted mission (AllowIndexing: false) stays hidden from /, /api/v1/missions, /llms.txt, and /sitemap.xml
-        using var unlistedMissionResp = await apiClient.PostAsJsonAsync(
+        using var unlistedMissionResp = await apiClient.PostMissionAsync(
             "/api/v1/missions",
             new CreateMissionRequest("Unlisted Integration Mission", "Hidden statement", "Hidden scope", "Bounds", "Evidence", AllowIndexing: false),
             PlatformJsonSerializerContext.Default.CreateMissionRequest);
@@ -725,6 +743,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
             Content = JsonContent.Create(new UpdateMissionRequest(AllowIndexing: true), PlatformJsonSerializerContext.Default.UpdateMissionRequest)
         };
         visibilityPatchReq.Headers.TryAddWithoutValidation("If-Match", $"\"rev-{unlisted.Revision}\"");
+        visibilityPatchReq.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
         using var visibilityPatchResp = await apiClient.SendAsync(visibilityPatchReq);
         Assert.Equal(HttpStatusCode.Forbidden, visibilityPatchResp.StatusCode);
 
@@ -734,6 +753,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
             Content = new StringContent("{}", Encoding.UTF8, "application/json")
         };
         patchReq.Headers.TryAddWithoutValidation("If-Match", "\"rev-1\"");
+        patchReq.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
         using var emptyPatchResp = await apiClient.SendAsync(patchReq);
         Assert.Equal(HttpStatusCode.BadRequest, emptyPatchResp.StatusCode);
         using (var doc = JsonDocument.Parse(await emptyPatchResp.Content.ReadAsStringAsync()))
@@ -780,7 +800,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         }
 
         // 5b. AgentRegistrationRequest with loopback jwks_uri triggers [PublicHttpUri]
-        using var badJwksResp = await apiClient.PostAsJsonAsync(
+        using var badJwksResp = await apiClient.PostRegistrationAsync(
             "/api/v1/auth/register",
             new AgentRegistrationRequest("bad-jwks-agent", "private_key_jwt", null, "http://127.0.0.1/jwks", "agent:read"),
             PlatformJsonSerializerContext.Default.AgentRegistrationRequest);
@@ -843,7 +863,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         using var apiClient = _fx.Factory.CreateClient();
         using var kcHttp = new HttpClient();
 
-        var regResp = await apiClient.PostAsJsonAsync(
+        var regResp = await apiClient.PostRegistrationAsync(
             "/api/v1/auth/register",
             new AgentRegistrationRequest("readonly-scope-agent", "client_secret_post", Scope: "agent:read"),
             PlatformJsonSerializerContext.Default.AgentRegistrationRequest);
@@ -868,7 +888,7 @@ public sealed partial class KeycloakAuthAndMcpIntegrationTests(KeycloakPlatformF
         apiClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", readOnlyToken);
         Assert.Equal(HttpStatusCode.OK, (await apiClient.GetAsync("/api/v1/agents/me")).StatusCode);
 
-        using var writeResp = await apiClient.PostAsJsonAsync(
+        using var writeResp = await apiClient.PostMissionAsync(
             "/api/v1/missions",
             new CreateMissionRequest("Forbidden Mission", "Stmt", "Scope", "Bounds", "Evid"),
             PlatformJsonSerializerContext.Default.CreateMissionRequest);

@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
-using Platform.Api.Html;
+
 using Platform.Contracts;
 using Platform.Core;
 
@@ -10,6 +10,13 @@ namespace Platform.Api.Endpoints;
 
 public static class HttpResultHelpers
 {
+    public static bool TryGetIdempotencyKey(HttpContext http, out string key)
+    {
+        var values = http.Request.Headers["Idempotency-Key"];
+        key = values.ToString();
+        return values.Count == 1 && Idempotency.IsValidKey(key);
+    }
+
     public static bool WantsHtml(HttpRequest req)
     {
         var accept = req.Headers.Accept.ToString();

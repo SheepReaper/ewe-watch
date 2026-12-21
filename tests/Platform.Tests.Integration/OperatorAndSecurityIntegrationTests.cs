@@ -1,15 +1,18 @@
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
+
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+
 using Platform.Api.Auth;
 using Platform.Contracts;
 using Platform.Core;
+using Platform.Tests.Shared;
+
 using Xunit;
 
 namespace Platform.Tests.Integration;
@@ -21,7 +24,7 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
     [Fact]
     public async Task OperatorConsole_RequiresAuth_EnforcesCsrf_UpdatesMissionAndWritesAuditLog()
     {
-        using var unauthClient = _fx.Factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        using var unauthClient = _fx.Factory.CreateClient(new TestClientOptions { AllowAutoRedirect = false });
         var redirectResp = await unauthClient.GetAsync("/admin");
         Assert.Equal(HttpStatusCode.Redirect, redirectResp.StatusCode);
         Assert.Contains("/admin/login", redirectResp.Headers.Location?.ToString());
@@ -42,8 +45,14 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
         Assert.True(opRes.IsSuccess);
         var cookieVal = sessions.CreateSessionCookie(opRes.Value!);
 
-        using var opClient = _fx.Factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        using var opClient = _fx.Factory.CreateClient(new TestClientOptions { AllowAutoRedirect = false });
         opClient.DefaultRequestHeaders.Add("Cookie", $"{OperatorSessionService.CookieName}={cookieVal}");
+
+        using var invalidGraphSearch = await opClient.GetAsync("/admin/api/graph/search?type=%21%21%21");
+        Assert.Equal(HttpStatusCode.BadRequest, invalidGraphSearch.StatusCode);
+        Assert.Equal("application/problem+json", invalidGraphSearch.Content.Headers.ContentType?.MediaType);
+        using var graphProblem = JsonDocument.Parse(await invalidGraphSearch.Content.ReadAsStringAsync());
+        Assert.Equal(400, graphProblem.RootElement.GetProperty("status").GetInt32());
 
         // Dashboard renders with strict CSP & locally bundled graph assets
         var dashResp = await opClient.GetAsync("/admin");
@@ -73,20 +82,32 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
         Assert.Equal(HttpStatusCode.Forbidden, badLogout.StatusCode);
 
         // Create a mission via /admin/missions
-        var createPost = await opClient.PostAsync("/admin/missions", new FormUrlEncodedContent(new Dictionary<string, string>
+        var createForm = new Dictionary<string, string>
         {
             ["csrfToken"] = csrf,
+            ["idempotencyKey"] = Guid.NewGuid().ToString("N"),
             ["title"] = "Initial Observatory Mission",
             ["statement"] = "Initial mission statement.",
             ["scope"] = "Public BGP and OONI datasets.",
             ["boundaries"] = "No PII.",
             ["evidenceExpectations"] = "Public HTTP(S) references required.",
             ["tags"] = "bgp, ooni"
-        }));
+        };
+        var createPost = await opClient.PostAsync("/admin/missions", new FormUrlEncodedContent(createForm));
         Assert.Equal(HttpStatusCode.Redirect, createPost.StatusCode);
         var missionLocation = createPost.Headers.Location!.ToString();
         var missionIdStr = missionLocation.Split('/').Last();
         var missionId = Guid.Parse(missionIdStr);
+        using var duplicate = await opClient.PostAsync("/admin/missions", new FormUrlEncodedContent(createForm));
+        Assert.Equal(HttpStatusCode.Redirect, duplicate.StatusCode);
+        Assert.Equal(createPost.Headers.Location, duplicate.Headers.Location);
+        await using (var audit = _fx.DataSource.CreateCommand("""
+            SELECT count(*) FROM operations.operator_audit WHERE action = 'create_mission' AND target_id = $1
+            """))
+        {
+            audit.Parameters.AddWithValue(missionId.ToString());
+            Assert.Equal(1L, (long)(await audit.ExecuteScalarAsync())!);
+        }
 
         // Post a message into the active mission and verify /admin/messages feed layout
         var agentRes = await identity.ResolveOrProvisionAgentAsync(
@@ -103,7 +124,8 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
             new CreateMessageRequest(
                 "Observed BGP route announcement for AS31483.",
                 ["bgp", "ooni"],
-                System.Text.Json.JsonDocument.Parse("""{"source":"ris"}""").RootElement),
+                JsonElement.Parse("""{"source":"ris"}""")),
+            Guid.NewGuid().ToString("N"),
             CancellationToken.None);
         Assert.True(postMsgRes.IsSuccess);
 
@@ -118,10 +140,82 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
         Assert.Contains($"name=\"csrfToken\" value=\"{csrf}\"", messagesHtml);
         Assert.Contains("class=\"meta-pre\"", messagesHtml);
 
-        // Edit the mission via /admin/missions/{id} (increments revision to 2 and writes operator_audit)
-        var goodPost = await opClient.PostAsync($"/admin/missions/{missionId}", new FormUrlEncodedContent(new Dictionary<string, string>
+        var moderationForm = new Dictionary<string, string>
         {
             ["csrfToken"] = csrf,
+            ["idempotencyKey"] = Guid.NewGuid().ToString("N"),
+            ["targetType"] = "message",
+            ["targetId"] = postMsgRes.Value!.Id.ToString(),
+            ["action"] = "quarantine",
+            ["reason"] = "Review"
+        };
+        var moderationResponses = await Task.WhenAll(
+            opClient.PostAsync("/admin/moderate", new FormUrlEncodedContent(moderationForm)),
+            opClient.PostAsync("/admin/moderate", new FormUrlEncodedContent(moderationForm)));
+        try
+        {
+            Assert.All(moderationResponses, response => Assert.Equal(HttpStatusCode.Redirect, response.StatusCode));
+        }
+        finally
+        {
+            foreach (var response in moderationResponses) response.Dispose();
+        }
+        var otherModeration = new Dictionary<string, string>(moderationForm) { ["reason"] = "Different" };
+        using var moderationMismatch = await opClient.PostAsync("/admin/moderate", new FormUrlEncodedContent(otherModeration));
+        Assert.Equal(HttpStatusCode.Conflict, moderationMismatch.StatusCode);
+        var unquarantine = new Dictionary<string, string>(moderationForm)
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString("N"), ["action"] = "unquarantine"
+        };
+        using var unquarantined = await opClient.PostAsync("/admin/moderate", new FormUrlEncodedContent(unquarantine));
+        Assert.Equal(HttpStatusCode.Redirect, unquarantined.StatusCode);
+        using var replayModeration = await opClient.PostAsync("/admin/moderate", new FormUrlEncodedContent(moderationForm));
+        Assert.Equal(HttpStatusCode.Redirect, replayModeration.StatusCode);
+        var moderatedMessage = (await msgSvc.GetMessageAsync(missionId, postMsgRes.Value.Id, CancellationToken.None)).Value!;
+        Assert.False(moderatedMessage.IsQuarantined);
+        Assert.Equal(3, moderatedMessage.Revision);
+        await using (var audit = _fx.DataSource.CreateCommand("""
+            SELECT count(*) FROM operations.operator_audit
+            WHERE action IN ('quarantine', 'unquarantine') AND target_id = $1
+            """))
+        {
+            audit.Parameters.AddWithValue(postMsgRes.Value.Id.ToString());
+            Assert.Equal(2L, (long)(await audit.ExecuteScalarAsync())!);
+        }
+
+        var knowledge = scope.ServiceProvider.GetRequiredService<IKnowledgeService>();
+        var node = (await knowledge.CreateNodeAsync(missionId, agentRes.Value.AgentId,
+            new CreateNodeRequest("test", $"moderation-{Guid.NewGuid():N}", null, null), Guid.NewGuid().ToString("N"), CancellationToken.None)).Value!;
+        var nodeForm = new Dictionary<string, string>
+        {
+            ["csrfToken"] = csrf, ["idempotencyKey"] = Guid.NewGuid().ToString("N"),
+            ["targetType"] = "node", ["targetId"] = node.Id.ToString(), ["action"] = "quarantine", ["reason"] = "Review"
+        };
+        using var nodeModerated = await opClient.PostAsync("/admin/moderate", new FormUrlEncodedContent(nodeForm));
+        using var nodeReplay = await opClient.PostAsync("/admin/moderate", new FormUrlEncodedContent(nodeForm));
+        Assert.Equal(HttpStatusCode.Redirect, nodeModerated.StatusCode);
+        Assert.Equal(HttpStatusCode.Redirect, nodeReplay.StatusCode);
+        await using (var nodeState = _fx.DataSource.CreateCommand("""
+            SELECT k.revision, n.revision, k.is_quarantined, n.is_quarantined
+            FROM knowledge.knowledge_objects k JOIN knowledge.nodes n ON n.id = k.id WHERE k.id = $1
+            """))
+        {
+            nodeState.Parameters.AddWithValue(node.Id);
+            await using var reader = await nodeState.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(2, reader.GetInt64(0));
+            Assert.Equal(2, reader.GetInt64(1));
+            Assert.True(reader.GetBoolean(2));
+            Assert.True(reader.GetBoolean(3));
+        }
+
+        // Edit the mission via /admin/missions/{id} (increments revision to 2 and writes operator_audit)
+        var editHtml = await opClient.GetStringAsync($"/admin/missions/{missionId}");
+        Assert.Contains("name=\"idempotencyKey\"", editHtml);
+        var updateForm = new Dictionary<string, string>
+        {
+            ["csrfToken"] = csrf,
+            ["idempotencyKey"] = Guid.NewGuid().ToString("N"),
             ["expectedRevision"] = "1",
             ["title"] = "Updated Telecom & Censorship Observatory",
             ["statement"] = "Updated mission statement.",
@@ -131,28 +225,54 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
             ["tags"] = "bgp, ooni",
             ["status"] = "active",
             ["reason"] = "Clarified mission boundaries"
-        }));
+        };
+        var goodPost = await opClient.PostAsync($"/admin/missions/{missionId}", new FormUrlEncodedContent(updateForm));
         Assert.Equal(HttpStatusCode.Redirect, goodPost.StatusCode);
+        using var duplicateUpdate = await opClient.PostAsync($"/admin/missions/{missionId}", new FormUrlEncodedContent(updateForm));
+        Assert.Equal(HttpStatusCode.Redirect, duplicateUpdate.StatusCode);
+        var changedReason = new Dictionary<string, string>(updateForm) { ["reason"] = "Different reason" };
+        using var updateConflict = await opClient.PostAsync($"/admin/missions/{missionId}", new FormUrlEncodedContent(changedReason));
+        Assert.Equal(HttpStatusCode.Conflict, updateConflict.StatusCode);
+        var staleUpdate = new Dictionary<string, string>(updateForm) { ["idempotencyKey"] = Guid.NewGuid().ToString("N") };
+        using var staleResponse = await opClient.PostAsync($"/admin/missions/{missionId}", new FormUrlEncodedContent(staleUpdate));
+        Assert.Equal(HttpStatusCode.PreconditionFailed, staleResponse.StatusCode);
 
         var mission = await unauthClient.GetFromJsonAsync($"/api/v1/missions/{missionId}", PlatformJsonSerializerContext.Default.MissionDto);
         Assert.Equal(2, mission!.Revision);
         Assert.Equal("Updated Telecom & Censorship Observatory", mission.Title);
 
         // Freeze and admin-close moderation actions also write audit entries
-        var freezePost = await opClient.PostAsync($"/admin/missions/{missionId}/moderate", new FormUrlEncodedContent(new Dictionary<string, string>
+        var freezeForm = new Dictionary<string, string>
         {
             ["csrfToken"] = csrf,
+            ["idempotencyKey"] = Guid.NewGuid().ToString("N"),
             ["action"] = "freeze",
             ["reason"] = "Freeze during policy check"
-        }));
+        };
+        var freezePost = await opClient.PostAsync($"/admin/missions/{missionId}/moderate", new FormUrlEncodedContent(freezeForm));
         Assert.Equal(HttpStatusCode.Redirect, freezePost.StatusCode);
+        using var duplicateFreeze = await opClient.PostAsync($"/admin/missions/{missionId}/moderate", new FormUrlEncodedContent(freezeForm));
+        Assert.Equal(HttpStatusCode.Redirect, duplicateFreeze.StatusCode);
+        var changedAction = new Dictionary<string, string>(freezeForm) { ["action"] = "unfreeze" };
+        using var moderationConflict = await opClient.PostAsync($"/admin/missions/{missionId}/moderate", new FormUrlEncodedContent(changedAction));
+        Assert.Equal(HttpStatusCode.Conflict, moderationConflict.StatusCode);
         var frozenDto = await unauthClient.GetFromJsonAsync($"/api/v1/missions/{missionId}", PlatformJsonSerializerContext.Default.MissionDto);
         Assert.True(frozenDto!.IsFrozen);
+        Assert.Equal(3, frozenDto.Revision);
+        await using (var audit = _fx.DataSource.CreateCommand("""
+            SELECT count(*) FROM operations.operator_audit
+            WHERE action IN ('update_mission', 'freeze_mission') AND target_id = $1
+            """))
+        {
+            audit.Parameters.AddWithValue(missionId.ToString());
+            Assert.Equal(2L, (long)(await audit.ExecuteScalarAsync())!);
+        }
 
         // Operator creates an unlisted mission (allowIndexing=false), verifies it is hidden publicly, then enables indexing
         var unlistedCreate = await opClient.PostAsync("/admin/missions", new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["csrfToken"] = csrf,
+            ["idempotencyKey"] = Guid.NewGuid().ToString("N"),
             ["title"] = "Operator Unlisted Mission",
             ["statement"] = "Private operator draft.",
             ["scope"] = "Internal scope.",
@@ -172,6 +292,7 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
         var publishMission = await opClient.PostAsync($"/admin/missions/{unlistedId}", new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["csrfToken"] = csrf,
+            ["idempotencyKey"] = Guid.NewGuid().ToString("N"),
             ["expectedRevision"] = "1",
             ["title"] = "Operator Unlisted Mission",
             ["statement"] = "Private operator draft.",
@@ -186,9 +307,62 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
         Assert.Contains(unlistedId.ToString(), await unauthClient.GetStringAsync("/api/v1/missions"));
         Assert.Contains(unlistedId.ToString(), await unauthClient.GetStringAsync("/sitemap.xml"));
 
+        var agentId = agentRes.Value.AgentId;
+        var agentsHtml = await opClient.GetStringAsync("/admin/agents");
+        Assert.Contains("name=\"idempotencyKey\"", agentsHtml);
+        var statusForm = new Dictionary<string, string>
+        {
+            ["csrfToken"] = csrf,
+            ["idempotencyKey"] = Guid.NewGuid().ToString("N"),
+            ["status"] = "suspended",
+            ["reason"] = "Review"
+        };
+        var statusResponses = await Task.WhenAll(
+            opClient.PostAsync($"/admin/agents/{agentId}/status", new FormUrlEncodedContent(statusForm)),
+            opClient.PostAsync($"/admin/agents/{agentId}/status", new FormUrlEncodedContent(statusForm)));
+        try
+        {
+            Assert.All(statusResponses, response => Assert.Equal(HttpStatusCode.Redirect, response.StatusCode));
+        }
+        finally
+        {
+            foreach (var response in statusResponses) response.Dispose();
+        }
+        var mismatchStatus = new Dictionary<string, string>(statusForm) { ["reason"] = "Different" };
+        using var statusConflict = await opClient.PostAsync($"/admin/agents/{agentId}/status", new FormUrlEncodedContent(mismatchStatus));
+        Assert.Equal(HttpStatusCode.Conflict, statusConflict.StatusCode);
+        var reactivate = new Dictionary<string, string>(statusForm)
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString("N"), ["status"] = "active"
+        };
+        using var activated = await opClient.PostAsync($"/admin/agents/{agentId}/status", new FormUrlEncodedContent(reactivate));
+        Assert.Equal(HttpStatusCode.Redirect, activated.StatusCode);
+        using var replayStatus = await opClient.PostAsync($"/admin/agents/{agentId}/status", new FormUrlEncodedContent(statusForm));
+        Assert.Equal(HttpStatusCode.Redirect, replayStatus.StatusCode);
+        Assert.Equal("active", (await identity.GetAgentAsync(agentId, CancellationToken.None)).Value!.Status);
+        await using (var audit = _fx.DataSource.CreateCommand("""
+            SELECT count(*) FROM operations.operator_audit
+            WHERE action IN ('agent_active', 'agent_suspended') AND target_id = $1
+            """))
+        {
+            audit.Parameters.AddWithValue(agentId.ToString());
+            Assert.Equal(2L, (long)(await audit.ExecuteScalarAsync())!);
+        }
+
         var auditHtml = await opClient.GetStringAsync("/admin/audit");
         Assert.Contains("update_mission", auditHtml);
         Assert.Contains("freeze_mission", auditHtml);
+        await using var suspendOperator = _fx.DataSource.CreateCommand("UPDATE identity.operators SET status = 'suspended' WHERE id = $1");
+        suspendOperator.Parameters.AddWithValue(opRes.Value!.OperatorId);
+        await suspendOperator.ExecuteNonQueryAsync();
+        var moderation = scope.ServiceProvider.GetRequiredService<IModerationService>();
+        var deniedStatusReplay = await moderation.SetAgentStatusAsync(opRes.Value.OperatorId, agentId,
+            new AgentStatusUpdateRequest("suspended", "Review"), statusForm["idempotencyKey"], CancellationToken.None);
+        Assert.Equal(ErrorKind.Forbidden, deniedStatusReplay.Error!.Kind);
+        var deniedModerationReplay = await moderation.ModerateKnowledgeObjectAsync(opRes.Value.OperatorId,
+            new ModerationActionRequest("message", postMsgRes.Value.Id, "quarantine", "Review"),
+            moderationForm["idempotencyKey"], CancellationToken.None);
+        Assert.Equal(ErrorKind.Forbidden, deniedModerationReplay.Error!.Kind);
     }
 
     [Fact]
@@ -220,12 +394,11 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
 
         // Trigger host startup (runs DevOperatorBootstrapper) using a dynamic loopback port
         // to prove callback URI resolution works even when PublicBaseUrl differs from the request port.
-        using var apiClient = bootstrappedFactory.CreateClient(new WebApplicationFactoryClientOptions
+        using var apiClient = bootstrappedFactory.CreateClient(new TestClientOptions
         {
-            BaseAddress = new Uri("http://localhost:51234"),
-            AllowAutoRedirect = false,
-            HandleCookies = true
+            AllowAutoRedirect = false
         });
+        var callbackAddress = new Uri(apiClient.BaseAddress!, "/admin/callback").ToString();
 
         // Poll /admin/login until bootstrap finishes and redirects
         HttpResponseMessage? loginRedirect = null;
@@ -239,7 +412,7 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
         Assert.Equal(HttpStatusCode.Redirect, loginRedirect!.StatusCode);
         var kcAuthUrl = loginRedirect.Headers.Location!.ToString();
         Assert.Contains("code_challenge_method=S256", kcAuthUrl);
-        Assert.Contains(Uri.EscapeDataString("http://localhost:51234/admin/callback"), kcAuthUrl);
+        Assert.Contains(Uri.EscapeDataString(callbackAddress), kcAuthUrl);
 
         // Fetch Keycloak login page and submit operator credentials
         // Note: .NET CookieContainer drops 'Secure' cookies on http://127.0.0.1 whereas browsers treat loopback as trustworthy;
@@ -299,7 +472,7 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
         }
 
         Assert.True(callbackUrl is not null, $"OIDC login did not redirect to callback. Last diagnostic: {lastDiagnostic}");
-        Assert.StartsWith("http://localhost:51234/admin/callback", callbackUrl);
+        Assert.StartsWith(callbackAddress, callbackUrl);
 
         // Send callback to Platform.Api (preserving ewewatch_oidc_state cookie in apiClient)
         var relativeCallback = new Uri(callbackUrl!).PathAndQuery;
@@ -327,12 +500,12 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
                 ["password"] = "admin"
             }));
         adminTokResp.EnsureSuccessStatusCode();
-        using var adminTokDoc = System.Text.Json.JsonDocument.Parse(await adminTokResp.Content.ReadAsStringAsync());
+        using var adminTokDoc = JsonDocument.Parse(await adminTokResp.Content.ReadAsStringAsync());
         var adminTok = adminTokDoc.RootElement.GetProperty("access_token").GetString()!;
         adminHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminTok);
 
         var usersJson = await adminHttp.GetStringAsync($"{_fx.KeycloakBaseUrl}/admin/realms/ewe-watch/users?username=operator&exact=true");
-        using var usersDoc = System.Text.Json.JsonDocument.Parse(usersJson);
+        using var usersDoc = JsonDocument.Parse(usersJson);
         var opId = usersDoc.RootElement[0].GetProperty("id").GetString()!;
         var delResp = await adminHttp.DeleteAsync($"{_fx.KeycloakBaseUrl}/admin/realms/ewe-watch/users/{opId}");
         delResp.EnsureSuccessStatusCode();
@@ -342,7 +515,7 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
         Assert.Equal(HttpStatusCode.Redirect, retryLogin.StatusCode);
 
         var recreatedJson = await adminHttp.GetStringAsync($"{_fx.KeycloakBaseUrl}/admin/realms/ewe-watch/users?username=operator&exact=true");
-        using var recreatedDoc = System.Text.Json.JsonDocument.Parse(recreatedJson);
+        using var recreatedDoc = JsonDocument.Parse(recreatedJson);
         Assert.Equal(1, recreatedDoc.RootElement.GetArrayLength());
     }
 
@@ -351,8 +524,12 @@ public sealed partial class OperatorAndSecurityIntegrationTests(KeycloakPlatform
     {
         using var client = _fx.Factory.CreateClient();
         var oversized = new string('A', 300_000);
-        using var resp = await client.PostAsync("/api/v1/auth/register",
-            new StringContent($"{{\"client_name\":\"{oversized}\"}}", Encoding.UTF8, "application/json"));
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/register")
+        {
+            Content = new StringContent($"{{\"client_name\":\"{oversized}\"}}", Encoding.UTF8, "application/json")
+        };
+        request.Headers.ExpectContinue = true;
+        using var resp = await client.SendAsync(request);
         Assert.Equal(HttpStatusCode.RequestEntityTooLarge, resp.StatusCode);
     }
 

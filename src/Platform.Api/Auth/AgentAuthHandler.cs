@@ -3,12 +3,13 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
-using Platform.Contracts;
+
 using Platform.Core;
 
 namespace Platform.Api.Auth;
@@ -129,9 +130,8 @@ public sealed class AgentBearerAuthenticationHandler(
         var clientIdClaim = jwt.TryGetClaim("client_id", out var cid) ? cid.Value
             : jwt.TryGetClaim("azp", out var azp) ? azp.Value
             : null;
-        var preferredName = _clientNameRegistry.TryGetClientName(clientIdClaim, out var registeredName)
-            ? registeredName
-            : clientIdClaim;
+        var preferredName = await _clientNameRegistry.FindAsync(issuer, clientIdClaim, Context.RequestAborted)
+            ?? clientIdClaim;
 
         var agentResult = await _identityService.ResolveOrProvisionAgentAsync(
             issuer, subject, preferredName, scopes, Context.RequestAborted);

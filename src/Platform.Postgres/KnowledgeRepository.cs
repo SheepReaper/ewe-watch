@@ -1,6 +1,10 @@
+using System.Globalization;
 using System.Text.Json;
+
 using Npgsql;
+
 using NpgsqlTypes;
+
 using Platform.Contracts;
 using Platform.Core;
 
@@ -10,9 +14,10 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
 {
     private readonly NpgsqlDataSource _dataSource = dataSource;
     private readonly CommunicationsOptions _commOptions = commOptions;
+    private readonly MutationIdempotencyExecutor _idempotency = new(dataSource);
 
     public async Task<ServiceResult<NodeDto>> CreateNodeAsync(
-        Guid missionId, Guid agentId, CreateNodeRequest request, CancellationToken ct)
+        Guid missionId, Guid agentId, CreateNodeRequest request, string idempotencyKey, CancellationToken ct)
     {
         var errors = RequestValidation.ValidateCreateNode(
             request, out var normalizedType, out var normalizedKey, out var propsJson, out var normalizedTags);
@@ -22,65 +27,54 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
                 ErrorKind.Validation, "Validation failed", "One or more node fields are invalid.", errors));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-
-        if (await PostgresHelpers.RequireActiveMissionAsync(conn, tx, missionId, ct) is { } mErr)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<NodeDto>.Fail(mErr);
-        }
-
-        var now = DateTimeOffset.UtcNow;
-        var id = Guid.CreateVersion7(now);
-
-        try
-        {
-            await InsertKnowledgeObjectAsync(conn, tx, id, missionId, "node", agentId, now, ct);
-
-            await using var cmd = new NpgsqlCommand("""
-                INSERT INTO knowledge.nodes (id, mission_id, kind, owner_id, type, semantic_key, properties, tags, revision, is_quarantined, created_at, updated_at)
-                VALUES ($1, $2, 'node', $3, $4, $5, $6::jsonb, $7, 1, FALSE, $8, $8)
-                """, conn, tx);
-            cmd.Parameters.AddWithValue(id);
-            cmd.Parameters.AddWithValue(missionId);
-            cmd.Parameters.AddWithValue(agentId);
-            cmd.Parameters.AddWithValue(normalizedType);
-            cmd.Parameters.AddWithValue(normalizedKey);
-            cmd.Parameters.AddWithValue(NpgsqlDbType.Jsonb, propsJson);
-            cmd.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Text, normalizedTags);
-            cmd.Parameters.AddWithValue(now);
-
-            await cmd.ExecuteNonQueryAsync(ct);
-            await tx.CommitAsync(ct);
-
-            return ServiceResult<NodeDto>.Ok(new NodeDto(
-                id,
-                missionId,
-                agentId,
-                normalizedType,
-                normalizedKey,
-                PostgresHelpers.ParseJson(propsJson),
-                normalizedTags,
-                1,
-                false,
-                now,
-                now,
-                PostgresHelpers.NodeLinks(missionId, id)));
-        }
-        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation)
-        {
-            await tx.RollbackAsync(ct);
-            var existingId = await FindActiveNodeIdAsync(conn, missionId, normalizedType, normalizedKey, ct);
-            var links = existingId.HasValue
-                ? new[] { new LinkDto($"/api/v1/missions/{missionId}/nodes/{existingId.Value}", "existing-resource") }
-                : null;
+        if (!Idempotency.IsValidKey(idempotencyKey))
             return ServiceResult<NodeDto>.Fail(new ServiceError(
-                ErrorKind.Conflict,
-                "Node already exists",
-                $"A node with type '{normalizedType}' and semanticKey '{normalizedKey}' already exists in mission {missionId}.",
-                Links: links));
-        }
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
+
+        var idempotency = new MutationIdempotency(
+            "agent", agentId, "node.create", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.CreateNodeRequest, missionId.ToString("D")));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.NodeDto,
+            (conn, tx, token) => PostgresHelpers.AuthorizeWorkspaceWriteAsync(conn, tx, missionId, agentId, token),
+            async (conn, tx, token) =>
+            {
+                var now = DateTimeOffset.UtcNow;
+                var id = Guid.CreateVersion7(now);
+                await InsertKnowledgeObjectAsync(conn, tx, id, missionId, "node", agentId, now, token);
+
+                await using var cmd = new NpgsqlCommand("""
+                    INSERT INTO knowledge.nodes (id, mission_id, kind, owner_id, type, semantic_key, properties, tags, revision, is_quarantined, created_at, updated_at)
+                    VALUES ($1, $2, 'node', $3, $4, $5, $6::jsonb, $7, 1, FALSE, $8, $8)
+                    ON CONFLICT (mission_id, type, semantic_key) WHERE deleted_at IS NULL DO NOTHING
+                    """, conn, tx);
+                cmd.Parameters.AddWithValue(id);
+                cmd.Parameters.AddWithValue(missionId);
+                cmd.Parameters.AddWithValue(agentId);
+                cmd.Parameters.AddWithValue(normalizedType);
+                cmd.Parameters.AddWithValue(normalizedKey);
+                cmd.Parameters.AddWithValue(NpgsqlDbType.Jsonb, propsJson);
+                cmd.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Text, normalizedTags);
+                cmd.Parameters.AddWithValue(now);
+                if (await cmd.ExecuteNonQueryAsync(token) == 0)
+                {
+                    var existingId = await FindActiveNodeIdAsync(conn, tx, missionId, normalizedType, normalizedKey, token);
+                    var links = existingId.HasValue
+                        ? new[] { new LinkDto($"/api/v1/missions/{missionId}/nodes/{existingId.Value}", "existing-resource") }
+                        : null;
+                    return ServiceResult<NodeDto>.Fail(new ServiceError(
+                        ErrorKind.Conflict, "Node already exists",
+                        $"A node with type '{normalizedType}' and semanticKey '{normalizedKey}' already exists in mission {missionId}.",
+                        Links: links));
+                }
+
+                return ServiceResult<NodeDto>.Ok(new NodeDto(
+                    id, missionId, agentId, normalizedType, normalizedKey, PostgresHelpers.ParseJson(propsJson),
+                    normalizedTags, 1, false, now, now, PostgresHelpers.NodeLinks(missionId, id)));
+            },
+            ct,
+            (conn, tx, result, token) => AuthorizeObjectReplayAsync(conn, tx, missionId, result.Id, "node", agentId, result.IsQuarantined, token));
     }
 
     public async Task<ServiceResult<NodeDto>> GetNodeAsync(Guid missionId, Guid nodeId, CancellationToken ct)
@@ -105,7 +99,7 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
     }
 
     public async Task<ServiceResult<NodeDto>> UpdateNodeAsync(
-        Guid missionId, Guid agentId, Guid nodeId, long expectedRevision, UpdateNodeRequest request, CancellationToken ct)
+        Guid missionId, Guid agentId, Guid nodeId, long expectedRevision, UpdateNodeRequest request, string idempotencyKey, CancellationToken ct)
     {
         var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
         string? propsJson = null;
@@ -140,57 +134,55 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
                 ErrorKind.Validation, "Validation failed", "One or more fields are invalid.", errors));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-
-        if (await PostgresHelpers.RequireActiveMissionAsync(conn, tx, missionId, ct) is { } mErr)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<NodeDto>.Fail(mErr);
-        }
-
-        var check = await CheckObjectOwnershipAndRevisionAsync(conn, tx, missionId, nodeId, "node", agentId, expectedRevision, ct);
-        if (!check.IsSuccess)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<NodeDto>.Fail(check.Error!);
-        }
-
-        var now = DateTimeOffset.UtcNow;
-        var newRevision = expectedRevision + 1;
-
-        await using var cmd = new NpgsqlCommand("""
-            UPDATE knowledge.nodes
-            SET properties = COALESCE($3::jsonb, properties),
-                tags = COALESCE($4, tags),
-                revision = $5,
-                updated_at = $6
-            WHERE mission_id = $1 AND id = $2 AND revision = $7 AND deleted_at IS NULL
-            RETURNING id, mission_id, owner_id, type, semantic_key, properties::text, tags, revision, is_quarantined, created_at, updated_at
-            """, conn, tx);
-        cmd.Parameters.AddWithValue(missionId);
-        cmd.Parameters.AddWithValue(nodeId);
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = propsJson is null ? DBNull.Value : propsJson });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, Value = tags is null ? DBNull.Value : tags });
-        cmd.Parameters.AddWithValue(newRevision);
-        cmd.Parameters.AddWithValue(now);
-        cmd.Parameters.AddWithValue(expectedRevision);
-
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct))
-        {
-            await reader.CloseAsync();
-            await tx.RollbackAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
             return ServiceResult<NodeDto>.Fail(new ServiceError(
-                ErrorKind.PreconditionFailed, "Stale revision", "Node was modified concurrently."));
-        }
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        var updated = ReadNode(reader);
-        await reader.CloseAsync();
+        var idempotency = new MutationIdempotency(
+            "agent", agentId, "node.update", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.UpdateNodeRequest,
+                missionId.ToString("D"), nodeId.ToString("D"), expectedRevision.ToString(CultureInfo.InvariantCulture)));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.NodeDto,
+            (conn, tx, token) => AuthorizeObjectChangeAsync(conn, tx, missionId, nodeId, "node", agentId, token),
+            async (conn, tx, token) =>
+            {
+                var check = await CheckObjectOwnershipAndRevisionAsync(conn, tx, missionId, nodeId, "node", agentId, expectedRevision, token);
+                if (!check.IsSuccess)
+                    return ServiceResult<NodeDto>.Fail(check.Error!);
 
-        await BumpKnowledgeObjectRevisionAsync(conn, tx, missionId, nodeId, newRevision, now, ct);
-        await tx.CommitAsync(ct);
-        return ServiceResult<NodeDto>.Ok(updated);
+                var now = DateTimeOffset.UtcNow;
+                var newRevision = expectedRevision + 1;
+                await using var cmd = new NpgsqlCommand("""
+                    UPDATE knowledge.nodes
+                    SET properties = COALESCE($3::jsonb, properties),
+                        tags = COALESCE($4, tags),
+                        revision = $5,
+                        updated_at = $6
+                    WHERE mission_id = $1 AND id = $2 AND revision = $7 AND deleted_at IS NULL
+                    RETURNING id, mission_id, owner_id, type, semantic_key, properties::text, tags, revision, is_quarantined, created_at, updated_at
+                    """, conn, tx);
+                cmd.Parameters.AddWithValue(missionId);
+                cmd.Parameters.AddWithValue(nodeId);
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = propsJson is null ? DBNull.Value : propsJson });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, Value = tags is null ? DBNull.Value : tags });
+                cmd.Parameters.AddWithValue(newRevision);
+                cmd.Parameters.AddWithValue(now);
+                cmd.Parameters.AddWithValue(expectedRevision);
+
+                await using var reader = await cmd.ExecuteReaderAsync(token);
+                if (!await reader.ReadAsync(token))
+                    return ServiceResult<NodeDto>.Fail(new ServiceError(
+                        ErrorKind.PreconditionFailed, "Stale revision", "Node was modified concurrently."));
+
+                var updated = ReadNode(reader);
+                await reader.CloseAsync();
+                await BumpKnowledgeObjectRevisionAsync(conn, tx, missionId, nodeId, newRevision, now, token);
+                return ServiceResult<NodeDto>.Ok(updated);
+            },
+            ct,
+            (conn, tx, result, token) => AuthorizeObjectReplayAsync(conn, tx, missionId, result.Id, "node", agentId, result.IsQuarantined, token));
     }
 
     public async Task<ServiceResult<PagedResponse<NodeDto>>> SearchNodesAsync(
@@ -300,7 +292,7 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
     }
 
     public async Task<ServiceResult<RelationshipDto>> CreateRelationshipAsync(
-        Guid missionId, Guid agentId, CreateRelationshipRequest request, CancellationToken ct)
+        Guid missionId, Guid agentId, CreateRelationshipRequest request, string idempotencyKey, CancellationToken ct)
     {
         var errors = RequestValidation.ValidateCreateRelationship(
             request, out var normalizedType, out var propsJson, out var normalizedTags);
@@ -310,60 +302,67 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
                 ErrorKind.Validation, "Validation failed", "One or more relationship fields are invalid.", errors));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-
-        if (await PostgresHelpers.RequireActiveMissionAsync(conn, tx, missionId, ct) is { } mErr)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<RelationshipDto>.Fail(mErr);
-        }
-
-        if (!await NodeExistsAsync(conn, tx, missionId, request.SourceId, ct) ||
-            !await NodeExistsAsync(conn, tx, missionId, request.DestinationId, ct))
-        {
-            await tx.RollbackAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
             return ServiceResult<RelationshipDto>.Fail(new ServiceError(
-                ErrorKind.NotFound, "Referenced node not found", $"Both sourceId and destinationId must reference active nodes in mission {missionId}."));
-        }
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        var now = DateTimeOffset.UtcNow;
-        var id = Guid.CreateVersion7(now);
+        var idempotency = new MutationIdempotency(
+            "agent", agentId, "relationship.create", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.CreateRelationshipRequest, missionId.ToString("D")));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.RelationshipDto,
+            async (conn, tx, token) =>
+            {
+                if (await PostgresHelpers.AuthorizeWorkspaceWriteAsync(conn, tx, missionId, agentId, token) is { } error)
+                    return error;
 
-        await InsertKnowledgeObjectAsync(conn, tx, id, missionId, "relationship", agentId, now, ct);
+                await using var nodes = new NpgsqlCommand("""
+                    SELECT ko.id FROM knowledge.knowledge_objects ko
+                    JOIN knowledge.nodes n ON n.mission_id = ko.mission_id AND n.id = ko.id
+                    WHERE ko.mission_id = $1 AND ko.kind = 'node' AND ko.id IN ($2, $3)
+                        AND ko.deleted_at IS NULL AND n.deleted_at IS NULL
+                    ORDER BY ko.id FOR SHARE OF ko, n
+                    """, conn, tx);
+                nodes.Parameters.AddWithValue(missionId);
+                nodes.Parameters.AddWithValue(request.SourceId);
+                nodes.Parameters.AddWithValue(request.DestinationId);
+                await using var reader = await nodes.ExecuteReaderAsync(token);
+                var count = 0;
+                while (await reader.ReadAsync(token)) count++;
+                return count == (request.SourceId == request.DestinationId ? 1 : 2)
+                    ? null
+                    : new ServiceError(ErrorKind.NotFound, "Referenced node not found",
+                        $"Both sourceId and destinationId must reference active nodes in mission {missionId}.");
+            },
+            async (conn, tx, token) =>
+            {
+                var now = DateTimeOffset.UtcNow;
+                var id = Guid.CreateVersion7(now);
+                await InsertKnowledgeObjectAsync(conn, tx, id, missionId, "relationship", agentId, now, token);
+                await using var cmd = new NpgsqlCommand("""
+                    INSERT INTO knowledge.relationships
+                        (id, mission_id, kind, owner_id, source_id, destination_id, type, properties, tags, revision, is_quarantined, created_at, updated_at)
+                    VALUES ($1, $2, 'relationship', $3, $4, $5, $6, $7::jsonb, $8, 1, FALSE, $9, $9)
+                    """, conn, tx);
+                cmd.Parameters.AddWithValue(id);
+                cmd.Parameters.AddWithValue(missionId);
+                cmd.Parameters.AddWithValue(agentId);
+                cmd.Parameters.AddWithValue(request.SourceId);
+                cmd.Parameters.AddWithValue(request.DestinationId);
+                cmd.Parameters.AddWithValue(normalizedType);
+                cmd.Parameters.AddWithValue(NpgsqlDbType.Jsonb, propsJson);
+                cmd.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Text, normalizedTags);
+                cmd.Parameters.AddWithValue(now);
+                await cmd.ExecuteNonQueryAsync(token);
 
-        await using var cmd = new NpgsqlCommand("""
-            INSERT INTO knowledge.relationships
-                (id, mission_id, kind, owner_id, source_id, destination_id, type, properties, tags, revision, is_quarantined, created_at, updated_at)
-            VALUES ($1, $2, 'relationship', $3, $4, $5, $6, $7::jsonb, $8, 1, FALSE, $9, $9)
-            """, conn, tx);
-        cmd.Parameters.AddWithValue(id);
-        cmd.Parameters.AddWithValue(missionId);
-        cmd.Parameters.AddWithValue(agentId);
-        cmd.Parameters.AddWithValue(request.SourceId);
-        cmd.Parameters.AddWithValue(request.DestinationId);
-        cmd.Parameters.AddWithValue(normalizedType);
-        cmd.Parameters.AddWithValue(NpgsqlDbType.Jsonb, propsJson);
-        cmd.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Text, normalizedTags);
-        cmd.Parameters.AddWithValue(now);
-
-        await cmd.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
-
-        return ServiceResult<RelationshipDto>.Ok(new RelationshipDto(
-            id,
-            missionId,
-            agentId,
-            request.SourceId,
-            request.DestinationId,
-            normalizedType,
-            PostgresHelpers.ParseJson(propsJson),
-            normalizedTags,
-            1,
-            false,
-            now,
-            now,
-            PostgresHelpers.RelationshipLinks(missionId, id, request.SourceId, request.DestinationId)));
+                return ServiceResult<RelationshipDto>.Ok(new RelationshipDto(
+                    id, missionId, agentId, request.SourceId, request.DestinationId, normalizedType,
+                    PostgresHelpers.ParseJson(propsJson), normalizedTags, 1, false, now, now,
+                    PostgresHelpers.RelationshipLinks(missionId, id, request.SourceId, request.DestinationId)));
+            },
+            ct,
+            (conn, tx, result, token) => AuthorizeObjectReplayAsync(conn, tx, missionId, result.Id, "relationship", agentId, result.IsQuarantined, token));
     }
 
     public async Task<ServiceResult<RelationshipDto>> GetRelationshipAsync(Guid missionId, Guid relationshipId, CancellationToken ct)
@@ -388,7 +387,7 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
     }
 
     public async Task<ServiceResult<RelationshipDto>> UpdateRelationshipAsync(
-        Guid missionId, Guid agentId, Guid relationshipId, long expectedRevision, UpdateRelationshipRequest request, CancellationToken ct)
+        Guid missionId, Guid agentId, Guid relationshipId, long expectedRevision, UpdateRelationshipRequest request, string idempotencyKey, CancellationToken ct)
     {
         var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
         string? propsJson = null;
@@ -423,56 +422,55 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
                 ErrorKind.Validation, "Validation failed", "One or more fields are invalid.", errors));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-
-        if (await PostgresHelpers.RequireActiveMissionAsync(conn, tx, missionId, ct) is { } mErr)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<RelationshipDto>.Fail(mErr);
-        }
-
-        var check = await CheckObjectOwnershipAndRevisionAsync(conn, tx, missionId, relationshipId, "relationship", agentId, expectedRevision, ct);
-        if (!check.IsSuccess)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<RelationshipDto>.Fail(check.Error!);
-        }
-
-        var now = DateTimeOffset.UtcNow;
-        var newRevision = expectedRevision + 1;
-
-        await using var cmd = new NpgsqlCommand("""
-            UPDATE knowledge.relationships
-            SET properties = COALESCE($3::jsonb, properties),
-                tags = COALESCE($4, tags),
-                revision = $5,
-                updated_at = $6
-            WHERE mission_id = $1 AND id = $2 AND revision = $7 AND deleted_at IS NULL
-            RETURNING id, mission_id, owner_id, source_id, destination_id, type, properties::text, tags, revision, is_quarantined, created_at, updated_at
-            """, conn, tx);
-        cmd.Parameters.AddWithValue(missionId);
-        cmd.Parameters.AddWithValue(relationshipId);
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = propsJson is null ? DBNull.Value : propsJson });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, Value = tags is null ? DBNull.Value : tags });
-        cmd.Parameters.AddWithValue(newRevision);
-        cmd.Parameters.AddWithValue(now);
-        cmd.Parameters.AddWithValue(expectedRevision);
-
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct))
-        {
-            await reader.CloseAsync();
-            await tx.RollbackAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
             return ServiceResult<RelationshipDto>.Fail(new ServiceError(
-                ErrorKind.PreconditionFailed, "Stale revision", "Relationship was modified concurrently."));
-        }
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        var updated = ReadRelationship(reader);
-        await reader.CloseAsync();
-        await BumpKnowledgeObjectRevisionAsync(conn, tx, missionId, relationshipId, newRevision, now, ct);
-        await tx.CommitAsync(ct);
-        return ServiceResult<RelationshipDto>.Ok(updated);
+        var idempotency = new MutationIdempotency(
+            "agent", agentId, "relationship.update", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.UpdateRelationshipRequest,
+                missionId.ToString("D"), relationshipId.ToString("D"), expectedRevision.ToString(CultureInfo.InvariantCulture)));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.RelationshipDto,
+            (conn, tx, token) => AuthorizeObjectChangeAsync(conn, tx, missionId, relationshipId, "relationship", agentId, token),
+            async (conn, tx, token) =>
+            {
+                var check = await CheckObjectOwnershipAndRevisionAsync(conn, tx, missionId, relationshipId, "relationship", agentId, expectedRevision, token);
+                if (!check.IsSuccess)
+                    return ServiceResult<RelationshipDto>.Fail(check.Error!);
+
+                var now = DateTimeOffset.UtcNow;
+                var newRevision = expectedRevision + 1;
+                await using var cmd = new NpgsqlCommand("""
+                    UPDATE knowledge.relationships
+                    SET properties = COALESCE($3::jsonb, properties),
+                        tags = COALESCE($4, tags),
+                        revision = $5,
+                        updated_at = $6
+                    WHERE mission_id = $1 AND id = $2 AND revision = $7 AND deleted_at IS NULL
+                    RETURNING id, mission_id, owner_id, source_id, destination_id, type, properties::text, tags, revision, is_quarantined, created_at, updated_at
+                    """, conn, tx);
+                cmd.Parameters.AddWithValue(missionId);
+                cmd.Parameters.AddWithValue(relationshipId);
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = propsJson is null ? DBNull.Value : propsJson });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, Value = tags is null ? DBNull.Value : tags });
+                cmd.Parameters.AddWithValue(newRevision);
+                cmd.Parameters.AddWithValue(now);
+                cmd.Parameters.AddWithValue(expectedRevision);
+
+                await using var reader = await cmd.ExecuteReaderAsync(token);
+                if (!await reader.ReadAsync(token))
+                    return ServiceResult<RelationshipDto>.Fail(new ServiceError(
+                        ErrorKind.PreconditionFailed, "Stale revision", "Relationship was modified concurrently."));
+
+                var updated = ReadRelationship(reader);
+                await reader.CloseAsync();
+                await BumpKnowledgeObjectRevisionAsync(conn, tx, missionId, relationshipId, newRevision, now, token);
+                return ServiceResult<RelationshipDto>.Ok(updated);
+            },
+            ct,
+            (conn, tx, result, token) => AuthorizeObjectReplayAsync(conn, tx, missionId, result.Id, "relationship", agentId, result.IsQuarantined, token));
     }
 
     public async Task<ServiceResult<PagedResponse<RelationshipDto>>> ListRelationshipsAsync(
@@ -559,8 +557,11 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
     }
 
     public async Task<ServiceResult<EvidenceDto>> CreateEvidenceAsync(
-        Guid missionId, Guid agentId, CreateEvidenceRequest request, CancellationToken ct)
+        Guid missionId, Guid agentId, CreateEvidenceRequest request, string idempotencyKey, bool stampRetrievedAt, CancellationToken ct)
     {
+        if (stampRetrievedAt && request.RetrievedAt.HasValue)
+            throw new ArgumentException("A server-stamped retrieval time cannot also be supplied by the caller.", nameof(request));
+
         var errors = RequestValidation.ValidateCreateEvidence(request, out var normUri, out var summary, out var provenanceJson);
         if (errors is not null)
         {
@@ -568,61 +569,60 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
                 ErrorKind.Validation, "Validation failed", "One or more evidence fields are invalid.", errors));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-
-        if (await PostgresHelpers.RequireActiveMissionAsync(conn, tx, missionId, ct) is { } mErr)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<EvidenceDto>.Fail(mErr);
-        }
-
-        if (!await KnowledgeObjectExistsAsync(conn, tx, missionId, request.TargetId, ct))
-        {
-            await tx.RollbackAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
             return ServiceResult<EvidenceDto>.Fail(new ServiceError(
-                ErrorKind.NotFound, "Target not found", $"Target knowledge object {request.TargetId} was not found in mission {missionId}."));
-        }
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        var now = DateTimeOffset.UtcNow;
-        var id = Guid.CreateVersion7(now);
-
-        await InsertKnowledgeObjectAsync(conn, tx, id, missionId, "evidence", agentId, now, ct);
-
-        await using var cmd = new NpgsqlCommand("""
-            INSERT INTO knowledge.evidence
-                (id, mission_id, kind, owner_id, target_id, source_uri, observed_at, retrieved_at, summary, provenance, revision, is_quarantined, created_at, updated_at)
-            VALUES ($1, $2, 'evidence', $3, $4, $5, $6, $7, $8, $9::jsonb, 1, FALSE, $10, $10)
-            """, conn, tx);
-        cmd.Parameters.AddWithValue(id);
-        cmd.Parameters.AddWithValue(missionId);
-        cmd.Parameters.AddWithValue(agentId);
-        cmd.Parameters.AddWithValue(request.TargetId);
-        cmd.Parameters.AddWithValue(normUri);
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = (object?)request.ObservedAt ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = (object?)request.RetrievedAt ?? DBNull.Value });
-        cmd.Parameters.AddWithValue(summary);
-        cmd.Parameters.AddWithValue(NpgsqlDbType.Jsonb, provenanceJson);
-        cmd.Parameters.AddWithValue(now);
-
-        await cmd.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
-
-        return ServiceResult<EvidenceDto>.Ok(new EvidenceDto(
-            id,
-            missionId,
-            agentId,
-            request.TargetId,
-            normUri,
-            request.ObservedAt,
-            request.RetrievedAt,
-            summary,
-            PostgresHelpers.ParseJson(provenanceJson),
-            1,
-            false,
-            now,
-            now,
-            PostgresHelpers.EvidenceLinks(missionId, id, request.TargetId)));
+        var idempotency = new MutationIdempotency(
+            "agent", agentId, "evidence.create", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.CreateEvidenceRequest,
+                missionId.ToString("D"), stampRetrievedAt ? "server-retrieved-at" : "client-retrieved-at"));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.EvidenceDto,
+            async (conn, tx, token) =>
+            {
+                if (await PostgresHelpers.AuthorizeWorkspaceWriteAsync(conn, tx, missionId, agentId, token) is { } error)
+                    return error;
+                await using var target = new NpgsqlCommand("""
+                    SELECT id FROM knowledge.knowledge_objects
+                    WHERE mission_id = $1 AND id = $2 AND deleted_at IS NULL FOR SHARE
+                    """, conn, tx);
+                target.Parameters.AddWithValue(missionId);
+                target.Parameters.AddWithValue(request.TargetId);
+                return await target.ExecuteScalarAsync(token) is null
+                    ? new ServiceError(ErrorKind.NotFound, "Target not found", $"Target knowledge object {request.TargetId} was not found in mission {missionId}.")
+                    : null;
+            },
+            async (conn, tx, token) =>
+            {
+                var now = DateTimeOffset.UtcNow;
+                var retrievedAt = stampRetrievedAt ? now : request.RetrievedAt;
+                var id = Guid.CreateVersion7(now);
+                await InsertKnowledgeObjectAsync(conn, tx, id, missionId, "evidence", agentId, now, token);
+                await using var cmd = new NpgsqlCommand("""
+                    INSERT INTO knowledge.evidence
+                        (id, mission_id, kind, owner_id, target_id, source_uri, observed_at, retrieved_at, summary, provenance, revision, is_quarantined, created_at, updated_at)
+                    VALUES ($1, $2, 'evidence', $3, $4, $5, $6, $7, $8, $9::jsonb, 1, FALSE, $10, $10)
+                    """, conn, tx);
+                cmd.Parameters.AddWithValue(id);
+                cmd.Parameters.AddWithValue(missionId);
+                cmd.Parameters.AddWithValue(agentId);
+                cmd.Parameters.AddWithValue(request.TargetId);
+                cmd.Parameters.AddWithValue(normUri);
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = (object?)request.ObservedAt ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = (object?)retrievedAt ?? DBNull.Value });
+                cmd.Parameters.AddWithValue(summary);
+                cmd.Parameters.AddWithValue(NpgsqlDbType.Jsonb, provenanceJson);
+                cmd.Parameters.AddWithValue(now);
+                await cmd.ExecuteNonQueryAsync(token);
+                return ServiceResult<EvidenceDto>.Ok(new EvidenceDto(
+                    id, missionId, agentId, request.TargetId, normUri, request.ObservedAt, retrievedAt,
+                    summary, PostgresHelpers.ParseJson(provenanceJson), 1, false, now, now,
+                    PostgresHelpers.EvidenceLinks(missionId, id, request.TargetId)));
+            },
+            ct,
+            (conn, tx, result, token) => AuthorizeObjectReplayAsync(conn, tx, missionId, result.Id, "evidence", agentId, result.IsQuarantined, token));
     }
 
     public async Task<ServiceResult<EvidenceDto>> GetEvidenceAsync(Guid missionId, Guid evidenceId, CancellationToken ct)
@@ -647,7 +647,7 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
     }
 
     public async Task<ServiceResult<EvidenceDto>> UpdateEvidenceAsync(
-        Guid missionId, Guid agentId, Guid evidenceId, long expectedRevision, UpdateEvidenceRequest request, CancellationToken ct)
+        Guid missionId, Guid agentId, Guid evidenceId, long expectedRevision, UpdateEvidenceRequest request, string idempotencyKey, CancellationToken ct)
     {
         var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
         string? normUri = null;
@@ -692,62 +692,60 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
                 ErrorKind.Validation, "Validation failed", "One or more evidence fields are invalid.", errors));
         }
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-
-        if (await PostgresHelpers.RequireActiveMissionAsync(conn, tx, missionId, ct) is { } mErr)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<EvidenceDto>.Fail(mErr);
-        }
-
-        var check = await CheckObjectOwnershipAndRevisionAsync(conn, tx, missionId, evidenceId, "evidence", agentId, expectedRevision, ct);
-        if (!check.IsSuccess)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<EvidenceDto>.Fail(check.Error!);
-        }
-
-        var now = DateTimeOffset.UtcNow;
-        var newRevision = expectedRevision + 1;
-
-        await using var cmd = new NpgsqlCommand("""
-            UPDATE knowledge.evidence
-            SET source_uri = COALESCE($3, source_uri),
-                observed_at = COALESCE($4, observed_at),
-                retrieved_at = COALESCE($5, retrieved_at),
-                summary = COALESCE($6, summary),
-                provenance = COALESCE($7::jsonb, provenance),
-                revision = $8,
-                updated_at = $9
-            WHERE mission_id = $1 AND id = $2 AND revision = $10 AND deleted_at IS NULL
-            RETURNING id, mission_id, owner_id, target_id, source_uri, observed_at, retrieved_at, summary, provenance::text, revision, is_quarantined, created_at, updated_at
-            """, conn, tx);
-        cmd.Parameters.AddWithValue(missionId);
-        cmd.Parameters.AddWithValue(evidenceId);
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)normUri ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = (object?)request.ObservedAt ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = (object?)request.RetrievedAt ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)summary ?? DBNull.Value });
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = (object?)provJson ?? DBNull.Value });
-        cmd.Parameters.AddWithValue(newRevision);
-        cmd.Parameters.AddWithValue(now);
-        cmd.Parameters.AddWithValue(expectedRevision);
-
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct))
-        {
-            await reader.CloseAsync();
-            await tx.RollbackAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
             return ServiceResult<EvidenceDto>.Fail(new ServiceError(
-                ErrorKind.PreconditionFailed, "Stale revision", "Evidence was modified concurrently."));
-        }
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        var updated = ReadEvidence(reader);
-        await reader.CloseAsync();
-        await BumpKnowledgeObjectRevisionAsync(conn, tx, missionId, evidenceId, newRevision, now, ct);
-        await tx.CommitAsync(ct);
-        return ServiceResult<EvidenceDto>.Ok(updated);
+        var idempotency = new MutationIdempotency(
+            "agent", agentId, "evidence.update", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.UpdateEvidenceRequest,
+                missionId.ToString("D"), evidenceId.ToString("D"), expectedRevision.ToString(CultureInfo.InvariantCulture)));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.EvidenceDto,
+            (conn, tx, token) => AuthorizeObjectChangeAsync(conn, tx, missionId, evidenceId, "evidence", agentId, token),
+            async (conn, tx, token) =>
+            {
+                var check = await CheckObjectOwnershipAndRevisionAsync(conn, tx, missionId, evidenceId, "evidence", agentId, expectedRevision, token);
+                if (!check.IsSuccess)
+                    return ServiceResult<EvidenceDto>.Fail(check.Error!);
+
+                var now = DateTimeOffset.UtcNow;
+                var newRevision = expectedRevision + 1;
+                await using var cmd = new NpgsqlCommand("""
+                    UPDATE knowledge.evidence
+                    SET source_uri = COALESCE($3, source_uri),
+                        observed_at = COALESCE($4, observed_at),
+                        retrieved_at = COALESCE($5, retrieved_at),
+                        summary = COALESCE($6, summary),
+                        provenance = COALESCE($7::jsonb, provenance),
+                        revision = $8,
+                        updated_at = $9
+                    WHERE mission_id = $1 AND id = $2 AND revision = $10 AND deleted_at IS NULL
+                    RETURNING id, mission_id, owner_id, target_id, source_uri, observed_at, retrieved_at, summary, provenance::text, revision, is_quarantined, created_at, updated_at
+                    """, conn, tx);
+                cmd.Parameters.AddWithValue(missionId);
+                cmd.Parameters.AddWithValue(evidenceId);
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)normUri ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = (object?)request.ObservedAt ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = (object?)request.RetrievedAt ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = (object?)summary ?? DBNull.Value });
+                cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = (object?)provJson ?? DBNull.Value });
+                cmd.Parameters.AddWithValue(newRevision);
+                cmd.Parameters.AddWithValue(now);
+                cmd.Parameters.AddWithValue(expectedRevision);
+
+                await using var reader = await cmd.ExecuteReaderAsync(token);
+                if (!await reader.ReadAsync(token))
+                    return ServiceResult<EvidenceDto>.Fail(new ServiceError(
+                        ErrorKind.PreconditionFailed, "Stale revision", "Evidence was modified concurrently."));
+                var updated = ReadEvidence(reader);
+                await reader.CloseAsync();
+                await BumpKnowledgeObjectRevisionAsync(conn, tx, missionId, evidenceId, newRevision, now, token);
+                return ServiceResult<EvidenceDto>.Ok(updated);
+            },
+            ct,
+            (conn, tx, result, token) => AuthorizeObjectReplayAsync(conn, tx, missionId, result.Id, "evidence", agentId, result.IsQuarantined, token));
     }
 
     public async Task<ServiceResult<PagedResponse<EvidenceDto>>> ListEvidenceAsync(
@@ -809,7 +807,7 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
     }
 
     public async Task<ServiceResult<AssessmentDto>> UpsertAssessmentAsync(
-        Guid missionId, Guid agentId, UpsertAssessmentRequest request, long? expectedRevision, CancellationToken ct)
+        Guid missionId, Guid agentId, UpsertAssessmentRequest request, long? expectedRevision, string idempotencyKey, CancellationToken ct)
     {
         var errors = RequestValidation.ValidateUpsertAssessment(request, out var reasoning);
         if (errors is not null)
@@ -820,15 +818,73 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
 
         var evidenceIds = (request.EvidenceIds ?? []).Distinct().ToArray();
 
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
+        if (!Idempotency.IsValidKey(idempotencyKey))
+            return ServiceResult<AssessmentDto>.Fail(new ServiceError(
+                ErrorKind.Validation, "Invalid idempotency key", "A valid idempotency key is required."));
 
-        if (await PostgresHelpers.RequireActiveMissionAsync(conn, tx, missionId, ct) is { } mErr)
-        {
-            await tx.RollbackAsync(ct);
-            return ServiceResult<AssessmentDto>.Fail(mErr);
-        }
+        var idempotency = new MutationIdempotency(
+            "agent", agentId, "assessment.upsert", idempotencyKey,
+            Idempotency.Fingerprint(request, PlatformJsonSerializerContext.Default.UpsertAssessmentRequest,
+                missionId.ToString("D"), expectedRevision?.ToString(CultureInfo.InvariantCulture) ?? "none"));
+        return await _idempotency.ExecuteAsync(
+            idempotency,
+            PlatformJsonSerializerContext.Default.AssessmentDto,
+            async (conn, tx, token) =>
+            {
+                if (await PostgresHelpers.AuthorizeWorkspaceWriteAsync(conn, tx, missionId, agentId, token) is { } error)
+                    return error;
 
+                // Assessment targets can themselves be assessments; serialize these writes per mission
+                // to avoid cyclic lock dependencies while preserving a stable target revision.
+                await using (var gate = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", conn, tx))
+                {
+                    gate.Parameters.AddWithValue($"assessment:{missionId:D}");
+                    await gate.ExecuteNonQueryAsync(token);
+                }
+
+                await using (var target = new NpgsqlCommand("""
+                    SELECT id FROM knowledge.knowledge_objects
+                    WHERE mission_id = $1 AND id = $2 AND deleted_at IS NULL FOR SHARE
+                    """, conn, tx))
+                {
+                    target.Parameters.AddWithValue(missionId);
+                    target.Parameters.AddWithValue(request.TargetId);
+                    if (await target.ExecuteScalarAsync(token) is null)
+                        return new ServiceError(ErrorKind.NotFound, "Target not found",
+                            $"Target knowledge object {request.TargetId} was not found in mission {missionId}.");
+                }
+
+                if (evidenceIds.Length > 0)
+                {
+                    await using var evidence = new NpgsqlCommand("""
+                        SELECT ko.id FROM knowledge.knowledge_objects ko
+                        JOIN knowledge.evidence e ON e.mission_id = ko.mission_id AND e.id = ko.id
+                        WHERE ko.mission_id = $1 AND ko.id = ANY($2) AND ko.kind = 'evidence'
+                            AND ko.deleted_at IS NULL AND e.deleted_at IS NULL
+                        ORDER BY ko.id FOR SHARE OF ko, e
+                        """, conn, tx);
+                    evidence.Parameters.AddWithValue(missionId);
+                    evidence.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Uuid, evidenceIds);
+                    await using var reader = await evidence.ExecuteReaderAsync(token);
+                    var count = 0;
+                    while (await reader.ReadAsync(token)) count++;
+                    if (count != evidenceIds.Length)
+                        return new ServiceError(ErrorKind.Validation, "Invalid evidence references",
+                            $"One or more evidenceIds do not reference active evidence in mission {missionId}.");
+                }
+
+                return null;
+            },
+            (conn, tx, token) => UpsertAssessmentInTransactionAsync(
+                conn, tx, missionId, agentId, request, expectedRevision, reasoning, evidenceIds, token),
+            ct,
+            (conn, tx, result, token) => AuthorizeObjectReplayAsync(conn, tx, missionId, result.Id, "assessment", agentId, result.IsQuarantined, token));
+    }
+
+    private static async Task<ServiceResult<AssessmentDto>> UpsertAssessmentInTransactionAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid missionId, Guid agentId,
+        UpsertAssessmentRequest request, long? expectedRevision, string? reasoning, Guid[] evidenceIds, CancellationToken ct)
+    {
         long currentTargetRevision;
         await using (var targetCmd = new NpgsqlCommand("""
             SELECT revision
@@ -840,30 +896,30 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
             targetCmd.Parameters.AddWithValue(request.TargetId);
             var revObj = await targetCmd.ExecuteScalarAsync(ct);
             if (revObj is null)
-            {
-                await tx.RollbackAsync(ct);
                 return ServiceResult<AssessmentDto>.Fail(new ServiceError(
                     ErrorKind.NotFound, "Target not found", $"Target knowledge object {request.TargetId} was not found in mission {missionId}."));
-            }
             currentTargetRevision = Convert.ToInt64(revObj);
         }
 
-        if (evidenceIds.Length > 0)
+        Guid? assessmentId;
+        await using (var lookup = new NpgsqlCommand("""
+            SELECT id FROM knowledge.assessments
+            WHERE mission_id = $1 AND owner_id = $2 AND target_id = $3 AND deleted_at IS NULL
+            """, conn, tx))
         {
-            await using var evCheckCmd = new NpgsqlCommand("""
-                SELECT COUNT(*)
-                FROM knowledge.evidence
-                WHERE mission_id = $1 AND id = ANY($2) AND deleted_at IS NULL
+            lookup.Parameters.AddWithValue(missionId);
+            lookup.Parameters.AddWithValue(agentId);
+            lookup.Parameters.AddWithValue(request.TargetId);
+            assessmentId = await lookup.ExecuteScalarAsync(ct) as Guid?;
+        }
+        if (assessmentId.HasValue)
+        {
+            await using var lockObject = new NpgsqlCommand("""
+                SELECT id FROM knowledge.knowledge_objects WHERE mission_id = $1 AND id = $2 FOR UPDATE
                 """, conn, tx);
-            evCheckCmd.Parameters.AddWithValue(missionId);
-            evCheckCmd.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Uuid, evidenceIds);
-            var validCount = Convert.ToInt64(await evCheckCmd.ExecuteScalarAsync(ct));
-            if (validCount != evidenceIds.Length)
-            {
-                await tx.RollbackAsync(ct);
-                return ServiceResult<AssessmentDto>.Fail(new ServiceError(
-                    ErrorKind.Validation, "Invalid evidence references", $"One or more evidenceIds do not reference active evidence in mission {missionId}."));
-            }
+            lockObject.Parameters.AddWithValue(missionId);
+            lockObject.Parameters.AddWithValue(assessmentId.Value);
+            await lockObject.ExecuteScalarAsync(ct);
         }
 
         Guid? existingId = null;
@@ -893,7 +949,6 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
         {
             if (expectedRevision.HasValue && expectedRevision.Value != existingRevision)
             {
-                await tx.RollbackAsync(ct);
                 return ServiceResult<AssessmentDto>.Fail(new ServiceError(
                     ErrorKind.PreconditionFailed,
                     "Stale revision",
@@ -902,7 +957,6 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
 
             if (!expectedRevision.HasValue)
             {
-                await tx.RollbackAsync(ct);
                 return ServiceResult<AssessmentDto>.Fail(new ServiceError(
                     ErrorKind.PreconditionFailed,
                     "If-Match required",
@@ -937,7 +991,6 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
             }
 
             await InsertAssessmentEvidenceAsync(conn, tx, existingId.Value, evidenceIds, ct);
-            await tx.CommitAsync(ct);
 
             return ServiceResult<AssessmentDto>.Ok(new AssessmentDto(
                 existingId.Value,
@@ -978,7 +1031,6 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
         }
 
         await InsertAssessmentEvidenceAsync(conn, tx, id, evidenceIds, ct);
-        await tx.CommitAsync(ct);
 
         return ServiceResult<AssessmentDto>.Ok(new AssessmentDto(
             id,
@@ -1147,6 +1199,53 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    private static async Task<ServiceError?> AuthorizeObjectReplayAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid missionId, Guid id, string kind, Guid agentId,
+        bool wasQuarantined, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT is_quarantined FROM knowledge.knowledge_objects
+            WHERE mission_id = $1 AND id = $2 AND kind = $3 AND owner_id = $4 AND deleted_at IS NULL
+            FOR SHARE
+            """, conn, tx);
+        command.Parameters.AddWithValue(missionId);
+        command.Parameters.AddWithValue(id);
+        command.Parameters.AddWithValue(kind);
+        command.Parameters.AddWithValue(agentId);
+        var quarantined = (bool?)await command.ExecuteScalarAsync(ct);
+        return quarantined switch
+        {
+            null => new ServiceError(ErrorKind.NotFound, $"{kind} not found",
+                $"The requested {kind} {id} was not found in mission {missionId}."),
+            bool value when value != wasQuarantined => new ServiceError(ErrorKind.Conflict, "Moderation state changed",
+                "The original response cannot be replayed because the object's moderation state has changed."),
+            _ => null
+        };
+    }
+
+    private static async Task<ServiceError?> AuthorizeObjectChangeAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid missionId, Guid id, string kind, Guid agentId, CancellationToken ct)
+    {
+        if (await PostgresHelpers.AuthorizeWorkspaceWriteAsync(conn, tx, missionId, agentId, ct) is { } error)
+            return error;
+
+        await using var cmd = new NpgsqlCommand("""
+            SELECT owner_id FROM knowledge.knowledge_objects
+            WHERE mission_id = $1 AND id = $2 AND kind = $3 AND deleted_at IS NULL
+            FOR UPDATE
+            """, conn, tx);
+        cmd.Parameters.AddWithValue(missionId);
+        cmd.Parameters.AddWithValue(id);
+        cmd.Parameters.AddWithValue(kind);
+        var owner = await cmd.ExecuteScalarAsync(ct);
+        return owner switch
+        {
+            null => new ServiceError(ErrorKind.NotFound, $"{kind} not found", $"The requested {kind} {id} was not found in mission {missionId}."),
+            Guid ownerId when ownerId == agentId => null,
+            _ => new ServiceError(ErrorKind.Forbidden, "Ownership required", $"Only the creator of {kind} {id} may modify it.")
+        };
+    }
+
     private static async Task<ServiceResult<bool>> CheckObjectOwnershipAndRevisionAsync(
         NpgsqlConnection conn, NpgsqlTransaction tx, Guid missionId, Guid id, string kind, Guid agentId, long expectedRevision, CancellationToken ct)
     {
@@ -1188,13 +1287,13 @@ public sealed class KnowledgeRepository(NpgsqlDataSource dataSource, Communicati
     }
 
     private static async Task<Guid?> FindActiveNodeIdAsync(
-        NpgsqlConnection conn, Guid missionId, string type, string semanticKey, CancellationToken ct)
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid missionId, string type, string semanticKey, CancellationToken ct)
     {
         await using var cmd = new NpgsqlCommand("""
             SELECT id FROM knowledge.nodes
             WHERE mission_id = $1 AND type = $2 AND semantic_key = $3 AND deleted_at IS NULL
             LIMIT 1
-            """, conn);
+            """, conn, tx);
         cmd.Parameters.AddWithValue(missionId);
         cmd.Parameters.AddWithValue(type);
         cmd.Parameters.AddWithValue(semanticKey);

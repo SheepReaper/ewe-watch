@@ -1,12 +1,15 @@
 using System.ComponentModel.DataAnnotations;
 using System.Reflection;
 using System.Text.Json.Nodes;
+
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.Extensions.Options;
 using Microsoft.OpenApi;
+
 using Platform.Contracts;
 using Platform.Core;
+
 using Scalar.AspNetCore;
 
 namespace Platform.Api.OpenApi;
@@ -18,8 +21,13 @@ internal sealed record OpenApiConcurrencyMetadata(
     bool ReturnsETag = false,
     bool ReturnsLocation = false);
 
+internal sealed record OpenApiIdempotencyMetadata;
+
 public static class EweWatchOpenApiExtensions
 {
+    public static RouteHandlerBuilder WithIdempotencyKey(this RouteHandlerBuilder builder) =>
+        builder.WithMetadata(new OpenApiIdempotencyMetadata());
+
     public static RouteHandlerBuilder WithETagCaching(this RouteHandlerBuilder builder) =>
         builder
             .WithMetadata(new OpenApiConcurrencyMetadata(SupportsIfNoneMatch: true, ReturnsETag: true))
@@ -216,6 +224,14 @@ public static class EweWatchOpenApiExtensions
                 }
 
                 // 2. Request concurrency / caching headers
+                if (metadata.OfType<OpenApiIdempotencyMetadata>().Any())
+                {
+                    AddHeaderParameterIfMissing(
+                        operation,
+                        "Idempotency-Key",
+                        required: true,
+                        "A unique 1–128 character key retained for 24 hours; reuse it only for the same request.");
+                }
                 var concurrency = metadata.OfType<OpenApiConcurrencyMetadata>().LastOrDefault();
                 if (concurrency is not null)
                 {
