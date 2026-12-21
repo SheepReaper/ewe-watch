@@ -68,7 +68,10 @@ intended release commit. Images go to `ghcr.io/<lowercase-owner>/<repo>/{api,mig
 Each image receives the exact Git tag (including `v`). Stable tags also update
 `latest`; prerelease tags do not. The uploaded `deployment-bundle` references the
 version-tagged images on tag runs and includes the generated Dockerfiles and Swarm
-configuration. It contains secret *instructions*, not populated credential files.
+configuration. Tagged release bundles set the migrations service to zero replicas;
+run migrations explicitly before starting new API replicas, as described in the
+[deployment runbook](DEPLOYMENT_RUNBOOK.md). The bundle contains secret
+*instructions*, not populated credential files.
 
 Temporary `build-<run>-<attempt>-<arch>` image tags and `buildcache-<arch>` cache tags
 are implementation artifacts, not deployment targets. Package cleanup policies

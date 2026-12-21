@@ -49,7 +49,28 @@ The published bundle mounts read-only configs and secrets from `/mnt/swarm/confi
 4. On initial Keycloak bootstrap, log into `https://watch.sheepreaper.com/auth` as `bootstrap-admin`, set the `ewe-watch-operator` client secret to match `/mnt/swarm/config/ewe-watch/secrets/operator_client_secret`, and create initial operator user(s) with the `operator` realm role (`ewe-watch-realm.json` is rendered automatically with `https://watch.sheepreaper.com/admin/callback`).
 
 ## 3. Publishing Swarm Stack, Pushing `:latest` Images & Portainer Updates
-[Platform.AppHost/Program.cs](../src/Platform.AppHost/Program.cs) configures Aspire 17 required parameters (`registry-endpoint`, `registry-repository`, `stack-name`, `public-hostname` in [Platform.AppHost/appsettings.json](../src/Platform.AppHost/appsettings.json)), optional parameters (`otlp-endpoint`, `db-node-constraint`, `trusted-proxies`, `api-replicas`, `cloudflared-replicas`, `target-platform`), and multi-arch Linux Buildx targets (`ContainerTargetPlatform.AllLinux` = `linux/amd64,linux/arm64` by default):
+[Platform.AppHost/Program.cs](../src/Platform.AppHost/Program.cs) configures Aspire 17 required parameters (`registry-endpoint`, `registry-repository`, `stack-name`, `public-hostname` in [Platform.AppHost/appsettings.json](../src/Platform.AppHost/appsettings.json)), optional parameters (`otlp-endpoint`, `db-node-constraint`, `trusted-proxies`, `api-replicas`, `migrations-replicas`, `cloudflared-replicas`, `target-platform`), and multi-arch Linux Buildx targets (`ContainerTargetPlatform.AllLinux` = `linux/amd64,linux/arm64` by default):
+
+Defaults target the project's GHCR repository. Override the registry, repository,
+hostname and stack name as appropriate for other installations. Aspire can
+reuse cached deployment state, so inspect generated image references before any
+push or deployment; changing appsettings or environment variables alone may not
+override previously cached values. CI produces version-tagged release bundles as
+described in [CI](CI.md).
+
+For an isolated preview with new parameter values, use a previously unused
+environment name; publishing does not deploy:
+
+```bash
+env 'Parameters__registry-endpoint=ghcr.io' \
+    'Parameters__registry-repository=YOUR-OWNER/YOUR-REPOSITORY' \
+    'Parameters__public-hostname=knowledge.example.org' \
+    'Parameters__stack-name=ewe-watch' \
+    aspire publish --environment my-preview --non-interactive -o artifacts/aspire-preview
+```
+
+The generated host paths use `/mnt/swarm/config/<stack-name>` and
+`/mnt/swarm/data/<stack-name>`; prepare those paths on the target nodes.
 
 ```bash
 # 1. Generate self-contained Swarm compose.yml, LF-normalized scripts, realm JSON, and secrets checklist
@@ -58,7 +79,7 @@ aspire publish -o artifacts/aspire-publish
 # Validate the rendered Compose file directly with Docker Swarm CLI (zero ${VAR} substitutions needed)
 docker stack config -c artifacts/aspire-publish/compose.yml
 
-# 2. Build multi-arch (linux/amd64 + linux/arm64) Native AOT images and push :latest tags (scr.sheepreaper.xyz/ewe-watch/{api,migrations}:latest)
+# 2. Build multi-arch (linux/amd64 + linux/arm64) Native AOT images and push :latest tags (ghcr.io/sheepreaper/ewe-watch/{api,migrations}:latest)
 #    Override target architecture if needed via Parameters__target-platform=linux/amd64 or linux/arm64
 aspire do push
 ```
@@ -90,6 +111,8 @@ Interactive Scalar API documentation is available at `https://watch.sheepreaper.
 
 ## 4. Schema Migrations & Compatibility
 - `migrations` executes `Platform.Migrations` with PostgreSQL advisory lock `78349102001` (`pg_advisory_lock`).
+- Direct Aspire publishes default to one migration replica; tagged CI release bundles intentionally specify zero. Set `Parameters__migrations-replicas` to `0` or `1` when generating a bundle. A stack with zero migration replicas does not run migrations automatically: explicitly run the release's migrations to completion before starting the new API replicas.
+- The generated Keycloak realm is imported only for a new realm. Replacing the import file does not update an existing realm; use the [scope migration procedure](MCP_SCOPE_MIGRATION.md) where applicable.
 - `Platform.Api` readiness probe (`/health/ready`) fails with HTTP `503` if the database schema version does not match `SchemaMigrator.ExpectedSchemaVersion` (currently `8`, including `0008_mission_cache_generation.sql`).
 - **Schema changes require a coordinated maintenance rollout:** old API replicas reject schema 8 and new replicas reject older schemas. Pause ingress and stop all API replicas, run the new migrations image to completion, then start the new API replicas and verify readiness before restoring ingress. Normal start-first rolling updates are not schema-compatible across this transition. Database restore and rollback from backup are not supported; do not assume the previous API can run against the migrated schema.
 - Client names registered after migration are stored in PostgreSQL for use by all replicas. Names that existed only in a previous replica's memory cannot be recovered by this migration.

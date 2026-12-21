@@ -15,10 +15,10 @@ var builder = DistributedApplication.CreateBuilder(args);
 // Required deployment parameters (defaults configured in appsettings.json)
 var registryEndpoint = builder.AddParameter("registry-endpoint")
     .AsRequired()
-    .WithDescription("Container registry host used by aspire publish and aspire do push (e.g. scr.sheepreaper.xyz).");
+    .WithDescription("Container registry host used by aspire publish and aspire do push (e.g. ghcr.io).");
 var registryRepository = builder.AddParameter("registry-repository")
     .AsRequired()
-    .WithDescription("Container repository namespace under the registry host (e.g. ewe-watch).");
+    .WithDescription("Container repository namespace under the registry host (e.g. sheepreaper/ewe-watch).");
 var stackNameParam = builder.AddParameter("stack-name")
     .AsRequired()
     .WithDescription("Docker Swarm stack name used for /mnt/swarm/config/{stackName} and /mnt/swarm/data/{stackName}.");
@@ -39,6 +39,9 @@ var trustedProxiesParam = builder.AddParameter("trusted-proxies")
 var apiReplicasParam = builder.AddParameter("api-replicas")
     .AsOptional()
     .WithDescription("Number of Platform.Api replicas in Docker Swarm (defaults to 2).");
+var migrationsReplicasParam = builder.AddParameter("migrations-replicas")
+    .AsOptional()
+    .WithDescription("Number of migration replicas in Docker Swarm: 0 or 1 (defaults to 1).");
 var cloudflaredReplicasParam = builder.AddParameter("cloudflared-replicas")
     .AsOptional()
     .WithDescription("Number of cloudflared tunnel replicas in Docker Swarm (defaults to 2).");
@@ -218,6 +221,12 @@ if (builder.ExecutionContext.IsPublishMode)
         var stackName = GetRequiredParam(stackNameParam);
         var configRoot = $"/mnt/swarm/config/{stackName}";
         var otlpEndpoint = GetOptionalParam(otlpEndpointParam);
+        var replicas = GetOptionalParam(migrationsReplicasParam) switch
+        {
+            null or "1" => 1,
+            "0" => 0,
+            _ => throw new InvalidOperationException("The migrations-replicas parameter must be 0 or 1.")
+        };
 
         ResetForSwarm(service, "backend_net");
         service.Image = $"{regHost}/{regRepo}/migrations:latest";
@@ -235,7 +244,7 @@ if (builder.ExecutionContext.IsPublishMode)
 
         service.Deploy = new Deploy
         {
-            Replicas = 1,
+            Replicas = replicas,
             Resources = SwarmMemory("migrations"),
             RestartPolicy = new RestartPolicy
             {

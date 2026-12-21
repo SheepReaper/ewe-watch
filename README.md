@@ -41,6 +41,10 @@ dotnet run --project src/Platform.AppHost/Platform.AppHost.csproj
 
 ### Publish Swarm Stack & Push `:latest` Images via Aspire CLI (No Manual Dockerfile)
 [Platform.AppHost/Program.cs](src/Platform.AppHost/Program.cs) configures Aspire 17 required/optional parameters, `.WithRemoteImageTag("latest")`, `AddDockerComposeEnvironment` (`compose.yml` tailored for Docker Swarm with `/mnt/swarm/config/{stackName}` + `/mnt/swarm/data/{stackName}` bind mounts, read-only secret files, `overlay` networks, and `cloudflared`), and dynamically generates the multi-stage Native AOT Dockerfiles:
+
+The defaults target this project's GHCR repository and public hostname. Override
+them for your own deployment before publishing or pushing; Aspire may reuse cached
+deployment parameters. Version-tagged release bundles are produced by [CI](docs/CI.md).
 ```bash
 # 1. Generate ready-to-run Swarm bundle (compose.yml, LF scripts, rendered realm JSON, secrets/README.md)
 aspire publish -o artifacts/aspire-publish
@@ -48,7 +52,7 @@ aspire publish -o artifacts/aspire-publish
 # Validate the generated stack config (no env substitution required)
 docker stack config -c artifacts/aspire-publish/compose.yml
 
-# 2. Build multi-arch (linux/amd64 + linux/arm64) Native AOT images and push :latest tags (scr.sheepreaper.xyz/ewe-watch/{api,migrations}:latest)
+# 2. Build multi-arch (linux/amd64 + linux/arm64) Native AOT images and push :latest tags (ghcr.io/sheepreaper/ewe-watch/{api,migrations}:latest)
 #    Override target architecture if needed via Parameters__target-platform=linux/amd64 or linux/arm64
 aspire do push
 ```
