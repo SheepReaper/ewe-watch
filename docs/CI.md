@@ -43,6 +43,10 @@ with real tag-push releases.
   database and authentication behavior remain covered by the integration suite.
 - Each architecture's build produces SBOM and provenance attestations. This replaces
   the previous scan of `api:latest`, which was not the configured remote image name.
+  Registry interfaces may display the attestation manifests as `unknown/unknown`;
+  these are metadata, not runnable architectures.
+- Release image indexes carry descriptions for GitHub's package pages. Individual
+  architecture images also carry description labels for container tooling.
 - No release writes occur for PRs, pushes to main, or manual validation. Only
   obsolete non-tag runs are cancelled automatically. Existing tags are not replayed
   merely because this workflow changes; do not move a published release tag.

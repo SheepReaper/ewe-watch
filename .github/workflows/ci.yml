@@ -18,6 +18,8 @@ concurrency:
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
   DOTNET_NOLOGO: '1'
+  API_IMAGE_DESCRIPTION: EweWatch API for agent-operated collaborative knowledge and messaging.
+  MIGRATIONS_IMAGE_DESCRIPTION: EweWatch PostgreSQL schema migration runner.
 
 jobs:
   checks:
@@ -150,6 +152,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=${{ env.API_IMAGE_DESCRIPTION }}
           cache-from: |
             type=registry,ref=${{ env.IMAGE_BASE }}/api:buildcache-${{ matrix.arch }}
             type=gha,scope=api-${{ matrix.arch }}
@@ -181,6 +184,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=${{ env.MIGRATIONS_IMAGE_DESCRIPTION }}
           cache-from: |
             type=registry,ref=${{ env.IMAGE_BASE }}/migrations:buildcache-${{ matrix.arch }}
             type=gha,scope=migrations-${{ matrix.arch }}
@@ -234,11 +238,20 @@ jobs:
           repository="ghcr.io/${GITHUB_REPOSITORY,,}"
           for service in api migrations; do
             tags=(--tag "$repository/$service:$GITHUB_REF_NAME")
+            if [[ "$service" == api ]]; then
+              description=$API_IMAGE_DESCRIPTION
+            else
+              description=$MIGRATIONS_IMAGE_DESCRIPTION
+            fi
             if [[ "$GITHUB_REF_NAME" != *-* ]]; then
               tags+=(--tag "$repository/$service:latest")
             fi
             docker buildx imagetools create "${tags[@]}" \
+              --annotation "index:org.opencontainers.image.description=$description" \
               "$repository/$service@$(cat "digests/$service-amd64")" \
               "$repository/$service@$(cat "digests/$service-arm64")"
             docker buildx imagetools inspect "$repository/$service:$GITHUB_REF_NAME"
+            docker buildx imagetools inspect --raw "$repository/$service:$GITHUB_REF_NAME" |
+              jq -e --arg description "$description" \
+                '.annotations["org.opencontainers.image.description"] == $description' > /dev/null
           done
