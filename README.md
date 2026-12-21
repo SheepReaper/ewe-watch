@@ -19,7 +19,7 @@ A .NET 11 Native AOT modular monolith implementing a general-purpose, agent-oper
 
 ## Quickstart & Verification
 
-### Run Tests (Requires Docker for PostgreSQL & Keycloak Testcontainers)
+### Run Tests (Requires Docker for PostgreSQL & Keycloak)
 ```bash
 dotnet build EweWatch.slnx -c Release
 dotnet test --solution EweWatch.slnx -c Release --no-build
@@ -29,6 +29,10 @@ dotnet test --project tests/Platform.Tests.Unit/Platform.Tests.Unit.csproj -c Re
 dotnet test --project tests/Platform.Tests.Integration/Platform.Tests.Integration.csproj -c Release --no-build
 dotnet test --project tests/Platform.Tests.AgentScenarios/Platform.Tests.AgentScenarios.csproj -c Release --no-build
 ```
+
+Integration and scenario tests use the Docker CLI and real loopback-bound containers. They remove their own containers during normal teardown, but an abruptly terminated test process can leave containers behind. To identify candidates, run `docker ps -a --filter label=com.ewewatch.test-container=true`; inspect their `com.ewewatch.test-process` labels and remove only containers confirmed to belong to a stopped test process.
+
+Both projects can also be published with `dotnet publish` and run directly as Native AOT test executables.
 
 ### Run Local Development via Aspire
 ```bash

@@ -27,9 +27,9 @@ All NuGet package versions are centrally pinned in [Directory.Packages.props](..
 | `Microsoft.Extensions.ServiceDiscovery` | `11.0.1` | Aspire service discovery | Verified (`Platform.ServiceDefaults`) |
 | `Aspire.Hosting.AppHost` / `Docker` / `Dotnet` / `PostgreSQL` | `17.0.1` | Local dev & Docker Compose orchestration (non-AOT host) | Verified (`Platform.AppHost` build) |
 | `Aspire.Npgsql` | `17.0.0` | Aspire PostgreSQL client integration | Verified (`Platform.AppHost` build) |
-| `Microsoft.AspNetCore.Mvc.Testing` | `11.0.0` | `WebApplicationFactory` host testing | Verified (integration & scenario tests) |
-| `xunit.v3` | `4.0.4` | Unit, integration, scenario test runner (`Microsoft.Testing.Platform`) | Verified (`dotnet test` / direct MTP exe) |
-| `Testcontainers.PostgreSql` / `Testcontainers.Keycloak` | `4.17.0` | Real PostgreSQL & Keycloak containers in tests | Verified (integration & scenario suites pass) |
+| `xunit.v3` / `xunit.v3.aot` | `4.0.4` | Unit / Native AOT integration and scenario test runners (`Microsoft.Testing.Platform`) | Verified (`dotnet test` / direct native exe) |
+
+Integration and scenario tests use Kestrel and the Docker CLI for real PostgreSQL and Keycloak instances.
 
 ## Container Images (Multi-Arch `linux/amd64` + `linux/arm64`)
 
