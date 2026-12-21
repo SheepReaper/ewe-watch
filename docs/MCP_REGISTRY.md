@@ -3,8 +3,11 @@
 For client authentication and interoperability, see the
 [MCP client guide](MCP_CLIENT_GUIDE.md), served as `/mcp.md`, and the
 [scope migration procedure](MCP_SCOPE_MIGRATION.md). Agentel listing preparation
-is tracked in [the readiness assessment](plans/agentel-mcp-readiness.md); it is
-separate from official MCP Registry publication.
+is separate from official MCP Registry publication. Its [submission draft](agentel-mcp-submission.json)
+can be checked with `pwsh -NoProfile -File scripts/Test-AgentelMcpSubmission.ps1`;
+`-ReadyForSubmission` also requires a contact address and explicit consent. The
+validator does not submit the form or make network requests. Verify the deployed
+service and form requirements before submitting.
 
 The root [server.json](../server.json) is the version-controlled publication manifest.
 It describes the hosted service, not a downloadable package. Never put credentials

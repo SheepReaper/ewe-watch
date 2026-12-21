@@ -30,7 +30,6 @@ appsettings.Local.json
 *.local.json
 .env
 .env.*
-!deploy/example.env
 *.secret
 *.key
 *.pem
